@@ -565,7 +565,7 @@ class PluginSmokeTests(unittest.TestCase):
         visible = asyncio.run(self.plugin.entry_capsule_list(include_locked=False))
         self.assertEqual(visible.value["count"], 1)
 
-    def test_capsule_nudge_only_when_catgirl_missing(self):
+    def test_capsule_nudge_also_asks_for_a_new_one(self):
         self._boot()
         nudged = asyncio.run(self.plugin.entry_capsule_nudge())
         self.assertIsInstance(nudged, PLUGIN_MODULE.Ok)
@@ -573,15 +573,61 @@ class PluginSmokeTests(unittest.TestCase):
         self.assertTrue(nudged.value["pushed"])
         sent = self.plugin.pushed[-1]
         self.assertEqual(sent["ai_behavior"], "respond")
-        self.assertIn("chronicle_write_capsule", sent["parts"][0]["text"])
+        self.assertIn("write_capsule", sent["parts"][0]["text"])
 
-        # 猫娘真的写了之后，不再重复打扰
+        # 她写过一枚之后仍要催新的一枚，并自动换一个解锁日
         asyncio.run(
             self.plugin.tool_write_capsule(text="本喵写给未来", unlock_date=today())
         )
         again = asyncio.run(self.plugin.entry_capsule_nudge())
         self.assertEqual(again.value["catgirl_count"], 1)
-        self.assertFalse(again.value["pushed"])
+        self.assertTrue(again.value["pushed"])
+        self.assertNotEqual(again.value["unlock_day"], today())
+        text = self.plugin.pushed[-1]["parts"][0]["text"]
+        self.assertIn("write_capsule", text)
+        self.assertIn("再", text)
+
+    def test_diary_nudge_once_a_day(self):
+        self._boot()
+        self.assertEqual(self.plugin._maybe_nudge_diary(), "nudged")
+        self.assertEqual(len(self.plugin.pushed), 1)
+        self.assertIn("叙白", self.plugin.pushed[-1]["parts"][0]["text"])
+        self.assertEqual(self.plugin._maybe_nudge_diary(), "already")
+
+    def test_wrong_year_is_corrected_to_a_day_with_data(self):
+        self._boot()
+        self.plugin.on_chat_message(text="今天聊点什么呢", sender="主人")
+        today_str = today()
+        wrong = "2024" + today_str[4:]
+        self.assertEqual(self.plugin._day_with_data(wrong), today_str)
+
+    def test_xubai_mention_pushes_hint(self):
+        self._boot()
+        self.plugin.on_chat_message(text="叙白，帮我翻翻11月26号第9条", sender="主人")
+        texts = [p["parts"][0]["text"] for p in self.plugin.pushed]
+        self.assertTrue(any("chronicle" in text for text in texts))
+
+    def test_tool_calls_are_recorded_and_listed(self):
+        self._boot()
+        asyncio.run(
+            self.plugin.tool_chronicle(action="write_capsule", text="审计测试", date=today())
+        )
+        logged = asyncio.run(self.plugin.entry_tool_calls())
+        self.assertIsInstance(logged, PLUGIN_MODULE.Ok)
+        self.assertEqual(logged.value["count"], 1)
+        row = logged.value["items"][0]
+        self.assertEqual(row["source"], "llm")
+        self.assertEqual(row["entry"], "write_capsule")
+        self.assertTrue(row["ok"])
+        self.assertEqual(row["args"]["action"], "write_capsule")
+        # 正文不落审计文件
+        self.assertNotIn("text", row["args"])
+
+        bad = asyncio.run(self.plugin.tool_chronicle(action="nope"))
+        self.assertTrue(bad["is_error"])
+        after = asyncio.run(self.plugin.entry_tool_calls())
+        self.assertEqual(after.value["items"][0]["entry"], "nope")
+        self.assertFalse(after.value["items"][0]["ok"])
 
     def test_capsule_due_reminder_once(self):
         self._boot()
@@ -1012,6 +1058,10 @@ class PluginSmokeTests(unittest.TestCase):
         self.assertEqual(single.value["text"], "第二句话")
         self.assertEqual(single.value["total"], 3)
 
+        # 取到的原文附带叙白的口吻：哥哥说的 → 「哥哥说过…」
+        self.assertTrue(single.value["spoken"].startswith("哥哥说过「"))
+        self.assertTrue(single.value["spoken"].endswith("第二句话」"))
+
         recent = asyncio.run(self.plugin.entry_recent(count=2, date=day))
         self.assertEqual([row["index"] for row in recent.value["items"]], [2, 3])
 
@@ -1019,10 +1069,13 @@ class PluginSmokeTests(unittest.TestCase):
         self.assertGreaterEqual(found.value["count"], 1)
         self.assertEqual(found.value["results"][0]["index"], 3)
 
-        # 越界与空查询要返回 Err，而不是抛异常
-        self.assertIsInstance(
-            asyncio.run(self.plugin.entry_get_turn(date=day, index=99)), PLUGIN_MODULE.Err
-        )
+        # 越界不算失败：返回 found=False + 一句呆萌回复，宿主不会弹「任务执行失败」；
+        # 空查询仍然要返回 Err，而不是抛异常。
+        missing = asyncio.run(self.plugin.entry_get_turn(date=day, index=99))
+        self.assertIsInstance(missing, PLUGIN_MODULE.Ok)
+        self.assertFalse(missing.value["found"])
+        self.assertEqual(missing.value["total"], 3)
+        self.assertTrue(str(missing.value["spoken"]).strip())
         self.assertIsInstance(asyncio.run(self.plugin.entry_search_chat(query="   ")), PLUGIN_MODULE.Err)
 
         # 给猫娘用的工具：同一个序号口径
@@ -1033,7 +1086,11 @@ class PluginSmokeTests(unittest.TestCase):
             [3],
         )
         self.assertTrue(asyncio.run(self.plugin.tool_search_chat(query="第二句"))["results"])
-        self.assertTrue(asyncio.run(self.plugin.tool_get_turn(index=99, date=day)).get("is_error"))
+        # 越界时工具也不报错，直接把叙白那句呆萌回复交给她
+        absent = asyncio.run(self.plugin.tool_get_turn(index=99, date=day))
+        self.assertFalse(absent.get("is_error"))
+        self.assertFalse(absent.get("found"))
+        self.assertTrue(str(absent.get("spoken") or "").strip())
 
         # 章节里的编号与接口口径一致
         asyncio.run(self.plugin.entry_build_today(with_diary=True))

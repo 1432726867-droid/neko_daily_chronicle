@@ -150,8 +150,8 @@ class CapsuleRouter(PluginRouter):
         description=tr(
             "entries.capsuleNudge.description",
             default=(
-                "检查猫娘是否封存过胶囊：她一枚都没有时，把补写提醒直接递给她（她会开口回应），"
-                "已经写过则不打扰。"
+                "检查猫娘的时间胶囊，并把「再写一枚」的提醒直接递给她（她会开口回应）；"
+                "她已经写过也不会跳过，默认换一个新的解锁日。"
             ),
         ),
         input_schema={
@@ -177,32 +177,46 @@ class CapsuleRouter(PluginRouter):
             plugin.store, today=today, include_text=False, include_locked=True
         )
         counts = capsule_mod.author_counts(items)
-        if counts["catgirl"]:
-            return Ok(
-                {
-                    "catgirl_count": counts["catgirl"],
-                    "pushed": False,
-                    "message": "她已经写过时间胶囊了",
-                }
-            )
-        day = ""
+        hers = [item for item in items if item["author"] == "catgirl"]
         if str(unlock_date or "").strip():
             day = plugin._normalize_day(unlock_date)
             if not day:
                 return Err(SdkError("解锁日期格式应为 YYYY-MM-DD，或今天/明天/后天"))
         else:
-            day = time.strftime(
-                "%Y-%m-%d", time.localtime(time.time() + 30 * 86400)
+            # 默认一个月后；她已经有一枚同一天解锁的话往后挪，别撞在一起
+            stamp = time.time() + 30 * 86400
+            used = {str(item.get("unlock_day") or "") for item in hers}
+            day = time.strftime("%Y-%m-%d", time.localtime(stamp))
+            for _ in range(60):
+                if day not in used:
+                    break
+                stamp += 86400
+                day = time.strftime("%Y-%m-%d", time.localtime(stamp))
+        if hers:
+            existing = "、".join(
+                str(item.get("unlock_day") or "") for item in hers[:3]
             )
-        message = (
-            "【时间胶囊提醒】主人刚查过插件：你还没有封存过任何时间胶囊，"
-            "目录里只有主人自己写的那枚（master），不是你的。"
-            f"现在调用 chronicle_write_capsule 补写一枚，以你自己的口吻写给未来的主人和自己，"
-            f"解锁日填 {day}。写完后把工具返回的 unlock_day 告诉主人——"
-            "不要只说「写好了」却不调用工具。"
-        )
+            message = (
+                f"【叙白】主人让我来提醒你：你已经封存过 {len(hers)} 枚胶囊（解锁日：{existing}），"
+                "这次可以再封一枚新的——但不是嘴上说「写好了」就算数。"
+                "现在调用 chronicle（action=write_capsule）写一枚，以你自己的口吻写给未来的主人和自己，"
+                f"解锁日填 {day}。写完把返回的 unlock_day 和 id 告诉主人。"
+            )
+        else:
+            message = (
+                "【叙白】我是叙白，刚替你翻过胶囊目录：你还没有封存过任何时间胶囊，"
+                "那枚 master 是主人写的，不是你的。"
+                "现在调用 chronicle（action=write_capsule）补写一枚，以你自己的口吻写给未来的主人和自己，"
+                f"解锁日填 {day}。写完把返回的 unlock_day 告诉主人。"
+            )
         pushed = plugin._push_to_catgirl(message, respond=True)
-        return Ok({"catgirl_count": 0, "pushed": pushed, "unlock_day": day})
+        return Ok(
+            {
+                "catgirl_count": counts["catgirl"],
+                "pushed": pushed,
+                "unlock_day": day,
+            }
+        )
 
     @plugin_entry(
         id="capsule_read",

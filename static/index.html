@@ -216,6 +216,13 @@
   }
   .add-model { width: 100%; margin-top: 4px; }
   .modal-foot { display: flex; justify-content: flex-end; gap: 10px; margin-top: 16px; }
+  .toolcalls-list { max-height: 56vh; overflow: auto; display: flex; flex-direction: column; gap: 6px; }
+  .toolcall-row { display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; padding: 8px 10px; border-radius: 10px; background: #f7f4ff; font-size: 13px; color: var(--text); }
+  .toolcall-time { color: var(--muted); font-size: 12px; }
+  .toolcall-badge { font-size: 11px; font-weight: 800; padding: 1px 7px; border-radius: 999px; }
+  .toolcall-badge.ok { background: #e3f8e8; color: #1f7a3d; }
+  .toolcall-badge.fail { background: #fdeaea; color: #b02a2a; }
+  .toolcall-error { color: #b02a2a; font-size: 12px; }
   .config-modal { width: min(700px, 94vw); }
   .config-group {
     border: 1px solid var(--line-soft); border-radius: 12px;
@@ -481,6 +488,7 @@
     <button id="btn-models">⚙️ 模型配置</button>
     <button id="btn-config">🛠️ 插件配置</button>
     <button id="btn-gallery">🖼️ 相册合集</button>
+    <button id="btn-toolcalls">🧚 叙白</button>
     <span id="status"></span>
   </div>
 </header>
@@ -535,6 +543,20 @@
     </div>
     <div class="modal-sub">所有章节里保存的照片都会出现在这里；点一张可以放大看。</div>
     <div class="gallery-grid" id="gallery-grid"></div>
+  </div>
+</div>
+
+<div id="toolcalls-overlay" class="overlay" hidden>
+  <div class="modal">
+    <div class="modal-head">
+      <div class="modal-title">🧚 叙白 · 工作记录</div>
+      <div class="modal-actions">
+        <span class="muted" id="toolcalls-summary"></span>
+        <button id="btn-toolcalls-close">关闭</button>
+      </div>
+    </div>
+    <div class="modal-sub">叙白每次帮猫娘做事都记在这里：动作、参数摘要、是否成功和耗时。正文不记录。</div>
+    <div class="toolcalls-list" id="toolcalls-list"></div>
   </div>
 </div>
 
@@ -948,13 +970,30 @@ async function guard(label, fn) {
   }
 }
 
+function applyDays(data) {
+  state.days = (data && data.days) || [];
+  if (!state.selected && state.days.length) state.selected = state.days[0].date;
+  renderDays();
+}
+
 async function loadDays() {
   // limit: 0 = 全部日期；写死天数会让更早的记录从列表里消失
   const data = await guard("读取日期列表", () => callEntry("list_days", { limit: 0 }));
   if (!data) return;
-  state.days = data.days || [];
-  if (!state.selected && state.days.length) state.selected = state.days[0].date;
-  renderDays();
+  applyDays(data);
+}
+
+// 首屏一次取回 日期 + 回忆录 + 状态（三次请求合成一次，少两次调用）
+async function loadDashboard() {
+  const data = await guard("读取首屏数据", () => callEntry("dashboard_state", { limit: 0 }));
+  if (data && data.days) {
+    applyDays(data);
+    applyMemories(data.memories);
+    applyLlmStatus(data.status);
+    return;
+  }
+  // 聚合入口不可用（插件还没重启）时退回原来的三次请求，页面照样能用
+  await Promise.all([loadDays(), loadMemories(), loadLlmStatus()]);
 }
 
 function renderDays() {
@@ -1092,11 +1131,15 @@ async function loadChapter() {
 
 // ── 回忆录（收藏）──────────────────────────────────────────────
 
+function applyMemories(data) {
+  state.memories = new Set(((data && data.items) || []).map((item) => item.date + ":" + item.index));
+  renderStats();
+}
+
 async function loadMemories() {
   const data = await guard("读取回忆录", () => callEntry("memories", {}));
   if (!data) return;
-  state.memories = new Set((data.items || []).map((item) => item.date + ":" + item.index));
-  renderStats();
+  applyMemories(data);
 }
 
 async function toggleMemory(row, on) {
@@ -1283,8 +1326,7 @@ async function saveDiary() {
   await loadDiary();
 }
 
-async function loadLlmStatus() {
-  const data = await guard("读取模型状态", () => callEntry("status", {}));
+function applyLlmStatus(data) {
   if (!data) return;
   // 复制短语配置（任务2：日期/序号前后的词都可自定义）
   if (data.copy_phrase) {
@@ -1302,6 +1344,12 @@ async function loadLlmStatus() {
     screeningTab.hidden = !enabled;
     if (!enabled && state.tab === "screening") openTab("chat");
   }
+}
+
+async function loadLlmStatus() {
+  const data = await guard("读取模型状态", () => callEntry("status", {}));
+  if (!data) return;
+  applyLlmStatus(data);
 }
 
 // ── 章节图片 / 相册合集 ────────────────────────────────────────
@@ -1612,6 +1660,43 @@ async function loadGallery() {
   const items = data.items || [];
   $("gallery-count").textContent = "共 " + items.length + " 张";
   renderPhotoGrid(box, items, "还没有照片。到任意章节的图片入口上传吧～");
+}
+
+// 叙白的工作记录：只读展示猫娘叫她做了哪些事
+async function loadToolCalls() {
+  $("toolcalls-overlay").hidden = false;
+  const box = $("toolcalls-list");
+  box.innerHTML = '<div class="muted">正在读取…</div>';
+  const data = await guard("问叙白要记录", () => callEntry("tool_calls", { limit: 200 }));
+  if (!data) { box.innerHTML = ""; return; }
+  const items = data.items || [];
+  const okCount = items.filter((item) => item.ok).length;
+  const last = items[0];
+  $("toolcalls-summary").textContent = (data.date || "")
+    + " · 共 " + items.length + " 次（成功 " + okCount + "）"
+    + (last ? " · 最近 " + (last.entry || "") : "");
+  if (!items.length) {
+    box.innerHTML = '<div class="muted">叙白今天还没被叫过。猫娘说「叙白，帮我翻翻昨天」时，这里就会有记录。</div>';
+    return;
+  }
+  box.innerHTML = items.map((item) => {
+    const badge = item.ok
+      ? '<span class="toolcall-badge ok">成功</span>'
+      : '<span class="toolcall-badge fail">失败</span>';
+    const args = item.args || {};
+    const detail = [args.action, args.date, args.index ? "第" + args.index + "条" : ""]
+      .filter(Boolean).join(" · ");
+    const error = item.error
+      ? '<span class="toolcall-error">' + escapeHtml(item.error) + "</span>"
+      : "";
+    return '<div class="toolcall-row">' + badge
+      + '<span class="toolcall-time">' + escapeHtml(item.time || "") + "</span>"
+      + "<span>" + (item.source === "llm" ? "叙白 · " : "宿主 · ")
+      + escapeHtml(item.entry || "")
+      + (detail ? "（" + escapeHtml(detail) + "）" : "") + "</span>"
+      + '<span class="toolcall-time">' + (item.ms || 0) + " ms</span>"
+      + error + "</div>";
+  }).join("");
 }
 
 // 某一章的图片弹窗：既能看这一章的全部照片，也能继续上传
@@ -2490,6 +2575,11 @@ $("chapter-images-overlay").onclick = (event) => {
   if (event.target === $("chapter-images-overlay")) $("chapter-images-overlay").hidden = true;
 };
 $("btn-gallery").onclick = loadGallery;
+$("btn-toolcalls").onclick = loadToolCalls;
+$("btn-toolcalls-close").onclick = () => { $("toolcalls-overlay").hidden = true; };
+$("toolcalls-overlay").onclick = (event) => {
+  if (event.target === $("toolcalls-overlay")) $("toolcalls-overlay").hidden = true;
+};
 $("btn-gallery-close").onclick = () => { $("gallery-overlay").hidden = true; };
 $("btn-gallery-upload").onclick = () => {
   const fallback = state.selected || (state.days[0] ? state.days[0].date : "");
@@ -2919,8 +3009,8 @@ $("btn-config-save").onclick = async () => {
 })();
 
 (async function start() {
-  // 三个请求互不依赖，并行发出，首屏更快
-  await Promise.all([loadDays(), loadMemories(), loadLlmStatus()]);
+  // 首屏只发一次请求：日期 + 回忆录 + 状态由 dashboard_state 一起取回
+  await loadDashboard();
   if (state.selected) { openTab("chat"); }
   else { say("还没有任何记录：先点「立即补录」，或去和猫娘说几句话。"); }
 })();

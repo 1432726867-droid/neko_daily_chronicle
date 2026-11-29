@@ -32,26 +32,63 @@ class ConfigRouter(PluginRouter):
     async def entry_status(self, **_):
         if self.main_plugin.store is None:
             return Err(SdkError("插件尚未初始化完成"))
+        return Ok(self._status_payload())
+
+    def _status_payload(self) -> dict:
         stats = self.main_plugin.store.stats()
+        return {
+            "days": stats["days"],
+            "chapters": stats["chapters"],
+            "diaries": stats["diaries"],
+            "first_day": stats["first_day"],
+            "last_day": stats["last_day"],
+            "today_turns": self.main_plugin.store.count_turns(local_day_key()),
+            "llm": self.main_plugin._llm_status(),
+            "capture": self.main_plugin._capture_status(),
+            "data_root": stats["root"],
+            "copy_phrase": {
+                "prefix": self.main_plugin.cfg.copy_phrase_prefix,
+                "mid": self.main_plugin.cfg.copy_phrase_mid,
+                "index_unit": self.main_plugin.cfg.copy_phrase_index_unit,
+                "suffix": self.main_plugin.cfg.copy_phrase_suffix,
+            },
+            "screening_enabled": bool(self.main_plugin.cfg.screening_enabled),
+            "config_warnings": list(self.main_plugin.cfg.warnings),
+        }
+
+    @plugin_entry(
+        id="dashboard_state",
+        name=tr("entries.dashboardState.name", default="浏览页首屏数据"),
+        description=tr(
+            "entries.dashboardState.description",
+            default="一次返回日期列表、回忆录与状态，供浏览页首屏使用（只读）。",
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "limit": {
+                    "type": "integer",
+                    "description": tr("fields.limitDays", default="最多返回多少天（0 = 全部）"),
+                    "default": 0,
+                }
+            },
+        },
+        llm_result_fields=["days", "memories", "status"],
+    )
+    async def entry_dashboard_state(self, limit: int = 0, **_):
+        if self.main_plugin.store is None:
+            return Err(SdkError("插件尚未初始化完成"))
+        days = await asyncio.to_thread(self.main_plugin._day_cards, limit=int(limit))
+        items = (
+            self.main_plugin.memories.list()
+            if self.main_plugin.memories is not None
+            else []
+        )
         return Ok(
             {
-                "days": stats["days"],
-                "chapters": stats["chapters"],
-                "diaries": stats["diaries"],
-                "first_day": stats["first_day"],
-                "last_day": stats["last_day"],
-                "today_turns": self.main_plugin.store.count_turns(local_day_key()),
-                "llm": self.main_plugin._llm_status(),
-                "capture": self.main_plugin._capture_status(),
-                "data_root": stats["root"],
-                "copy_phrase": {
-                    "prefix": self.main_plugin.cfg.copy_phrase_prefix,
-                    "mid": self.main_plugin.cfg.copy_phrase_mid,
-                    "index_unit": self.main_plugin.cfg.copy_phrase_index_unit,
-                    "suffix": self.main_plugin.cfg.copy_phrase_suffix,
-                },
-                "screening_enabled": bool(self.main_plugin.cfg.screening_enabled),
-                "config_warnings": list(self.main_plugin.cfg.warnings),
+                "days": days,
+                "memories": {"count": len(items), "items": items},
+                "status": self._status_payload(),
             }
         )
 

@@ -110,7 +110,7 @@
 | `select_day` | 面板切换到指定日期 | `date` |
 | `capsule_write` | 封存一枚时间胶囊 | `text`,`unlock_date` |
 | `capsule_list` | 列出时间胶囊（未到期只回日期/字数；带 `master_count` / `catgirl_count`） | `limit`,`include_locked`,`author` |
-| `capsule_nudge` | 猫娘一枚都没写时，把补写提醒递给她（`respond`），已写过则不打扰 | `unlock_date` |
+| `capsule_nudge` | 把「再写一枚时间胶囊」的提醒递给她（`respond`）；已写过也照催，默认换新的解锁日 | `unlock_date` |
 | `capsule_read` | 打开已到期胶囊（按 id 或日期） | `id`,`date` |
 
 > 日期参数 `date` 接受 `YYYY-MM-DD` / `YYYY/MM/DD` / `YYYY.MM.DD` / `YYYYMMDD`，
@@ -120,21 +120,16 @@
 
 ### 5.2 LLM 工具（让角色自己能翻记录）
 
-| 工具 | 作用 |
+只有一个注入对话的工具，按 `action` 分发（每轮约百 token）：
+
+| `action` | 作用 |
 | --- | --- |
-| `chronicle_read_diary` | 读某天日记（无日记退化为章节，返回 `kind` 标明） |
-| `chronicle_list_days` | 列出有记录的日期 |
-| `chronicle_note` | 补记一件值得记住的事进当天记录 |
-| `chronicle_recent` | 最近几条原文 |
-| `chronicle_get_turn` | 按序号取一条原文 |
-| `chronicle_read_day` | 读某天对话区间 |
-| `chronicle_search_chat` | 在对话原文里搜关键词 |
-| `chronicle_cat_write_diary` | 猫娘把想记的事写进她那篇日记（追加或整篇重写） |
-| `chronicle_read_diary` | 读猫娘自己写的日记（对话里「日记」统一指向它） |
-| `chronicle_love_diary` | 「爱妻日记」+日期的专用通道，读自动生成的每日日记 |
-| `chronicle_write_capsule` | 猫娘以自己口吻封存未来某天才能打开的话 |
-| `chronicle_list_capsules` | 列出时间胶囊（未到期不返回正文） |
-| `chronicle_read_capsule` | 打开已到期胶囊；未到期返回剩余天数 |
+| `read_diary` / `write_diary` | 读/写猫娘自己的日记（写默认追加） |
+| `write_capsule` | 以猫娘口吻封存时间胶囊（`date` = 解锁日） |
+| `read_capsule` | 带日期打开那天到期的胶囊；不带日期列出全部 |
+| `get_turn` | 按日期+序号取一条对话原文（`date` + `index`） |
+
+具体实现仍是 `tool_*` 方法（不再逐个注册为 LLM 工具）；检索、统计、拾光、放映厅等改由 `@plugin_entry` 供面板/宿主 Agent 调用。
 
 ### 5.3 生命周期 / 定时器 / 消息
 
@@ -300,6 +295,18 @@ python tools/package_plugin.py    # 同步源码 → 调宿主打包 → 校验�
 
 | 日期 | 版本 | 改动摘要 | 涉及文件 |
 | --- | --- | --- | --- |
+| 2026-11-29 | 0.2.0 | **体验**：叙白查不到记录时不再返回 `Err`（宿主会弹「任务执行失败」），改为 `Ok` + 随机一句呆萌回复（`NOT_FOUND_REPLIES`）并带 `note`（当天共几条）；查到原文时附带 `spoken`——哥哥说的念作「哥哥说过「原文」」，猫娘自己说的念作「你说过「原文」」，她直接念一次即可 | `routers/search.py`、`tests/test_entry_smoke.py` |
+| 2026-11-29 | 0.2.0 | **修复**：主人点名「叙白」时的提示改回 `read`（原来 `respond=True` 会额外起一轮，出现「问叙白 → 再回一条」的双回复）；现在只注入一次，她在同一回合里调用工具作答 | `__init__.py` |
+| 2026-11-29 | 0.2.0 | **性能**：备忘录自动整理加失败熔断——`state["auto_tidy_fail"]` 按天记失败次数，同一天失败 2 次后整天跳过，避免每次重启都重烧 3 次超时；成功时清零 | `__init__.py` |
+| 2026-11-29 | 0.2.0 | **性能**：浏览页首屏三次请求合并为一次——新增只读入口 `dashboard_state`（返回 `days` + `memories` + `status`），前端首屏改成一次调用（聚合入口不可用时自动退回三连），并把 `status` 的返回体抽成 `_status_payload()` 复用；该入口不进审计 | `routers/config.py`、`__init__.py`、`static/index.html`、`i18n/*.json` |
+| 2026-11-29 | 0.2.0 | **修复**：猫娘调用时把年份写成 2024，导致「11月26号第9条」查成 2024-11-26（0 条）。新增 `_day_with_data`：解析出的日期没有记录时，优先按今年、再按前后年找同月同日有数据的年份；`get_turn`/`read_day`/`recent` 都走这个纠正；叙白提示里补上「今天是 YYYY-MM-DD」 | `__init__.py`、`routers/search.py`、`tests/test_entry_smoke.py` |
+| 2026-11-29 | 0.2.0 | **功能**：审计覆盖宿主 Agent 与前端调用——路由入口统一包一层记录（`source=entry`），`chronicle` 工具内部用 contextvar 避免重复记录；弹窗按来源显示「叙白 / 宿主」；纯刷新类入口（status/list_days/tool_calls 等）不记，避免淹没真实调用 | `__init__.py`、`static/index.html` |
+| 2026-11-29 | 0.2.0 | **功能**：叙白主动出现——胶囊到期提醒改为叙白口吻；新增「三天没写日记」提醒（每进程每天最多一次、`read` 不触发回复）；浏览页弹窗加统计行（今日次数 / 成功数 / 最近动作） | `__init__.py`、`static/index.html`、`tests/test_entry_smoke.py` |
+| 2026-11-28 | 0.2.0 | **文案**：记录官拟人化为「叙白」——常驻工具描述改为「猫娘身边的记录精灵」，胶囊催写改为叙白的口吻，浏览页按钮与弹窗改为「🧚 叙白 / 工作记录」；`enum` 动作名保持不变以保证模型选择准确率 | `__init__.py`、`routers/capsule.py`、`static/index.html`、`i18n/*.json`、`README.md` |
+| 2026-11-28 | 0.2.0 | **功能**：新增工具调用审计——`chronicle` 每次被调用都写一条 `data/tool_calls/<日期>.jsonl`（只记动作、参数摘要、成败、耗时，不记正文），保留 30 天；新增只读入口 `tool_calls`，浏览页加了「📜 工具调用」弹窗；`chronicle` 的 schema 再压到约 78 tokens | `__init__.py`、`routers/audit.py`、`routers/__init__.py`、`static/index.html`、`i18n/*.json`、`tests/test_entry_smoke.py`、`DEVELOPER.md` |
+| 2026-11-26 | 0.2.0 | **性能**：把 23 个 `@llm_tool` 合并为 1 个 `chronicle`（`action` 分发：读/写日记、封存/打开胶囊、按序号取原文），每轮对话工具定义从约 2.7k tokens 降到约 100 tokens；其余 `tool_*` 方法保留为内部实现，检索/统计/拾光/放映厅改由 `@plugin_entry` 供面板与宿主 Agent 调用 | `__init__.py`、`routers/capsule.py`、`docs/quickstart.md`、`tests/test_entry_smoke.py`、`DEVELOPER.md` |
+| 2026-11-26 | 0.2.0 | **精简**：其余 22 个 `@llm_tool` 的 `description` 统一压到 1–2 句，保留触发词与「不要先翻自己的记忆」等关键约束，减少工具描述占用 | `__init__.py`、`DEVELOPER.md` |
+| 2026-11-26 | 0.2.0 | **修复**：`capsule_nudge` 不再因为「她已经有一枚」就静默——只要主人催，就把「再写一枚」的带解锁日提醒递给她（默认一个月后，并自动避开她已用的解锁日）；`chronicle_write_capsule` 的工具描述补上「时间胶囊 / 写胶囊 / 写给未来 / 圣诞节打开 / 再写一份」等触发说法，并明确「不要只说写好了却不调用」 | `routers/capsule.py`、`__init__.py`、`i18n/*.json`、`tests/test_entry_smoke.py`、`DEVELOPER.md` |
 | 2026-11-02 | 0.2.0 | **新增**：`capsule_nudge`（面板按钮「提醒猫娘补写」）——检查 `catgirl_count`，为 0 时把补写提醒用 `_push_to_catgirl(..., respond=True)` 递给她并让她开口回应，已写过则不打扰；`_push_to_catgirl` 新增 `respond` 参数（`ai_behavior="respond"`）。注意：宿主 Agent 的插件任务闸门只认**主人消息**，插件推送的系统通知 `external_intent=0` 不会触发她执行插件任务，所以推送只能让她「知道」，真正落盘仍需主人的指令触发 | `routers/capsule.py`、`__init__.py`、`i18n/*.json`、`tests/test_entry_smoke.py` |
 | 2026-11-02 | 0.2.0 | **修复**：区分「主人写的」和「猫娘写的」胶囊——`capsule_list` 与 `chronicle_list_capsules` 新增 `author` 过滤与 `master_count` / `catgirl_count`（并把 `catgirl_count` 放在 `llm_result_fields` 首位，避免宿主摘要只报总数被误读成「她写好了」）；面板与浏览页按作者分组显示；工具描述明确「主人问『你写了吗』只能看 catgirl 的条目」 | `chronicle/capsule.py`、`routers/capsule.py`、`__init__.py`、`ui/panel.tsx`、`static/index.html`、`i18n/*.json`、`tests/test_capsule.py`、`tests/test_entry_smoke.py` |
 | 2026-11-02 | 0.2.0 | **新增**：时间胶囊（`capsule_write` / `capsule_list` / `capsule_read`）——一枚一个 JSON，到期前只返回日期与字数、正文绝不下发；到期后主人在面板/浏览页、猫娘经 `chronicle_write_capsule` / `chronicle_list_capsules` / `chronicle_read_capsule` 可读写；新增 `capsule_tick` 到期提醒（每小时检查、默认 9 点后、每枚只提醒猫娘一次），配置 `capsule_dir` / `capsule_notify_enabled` / `capsule_notify_hour` | `chronicle/capsule.py`、`routers/capsule.py`、`__init__.py`、`chronicle/config.py`、`chronicle/store.py`、`ui/panel.tsx`、`static/index.html`、`plugin.toml`、`config.example.toml`、`config.schema.json`、`i18n/*.json`、`tests/test_capsule.py`、`tests/test_entry_smoke.py` |

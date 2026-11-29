@@ -207,8 +207,7 @@ class ScreeningRouter(PluginRouter):
             reader_mod.describe_rows(rows),
             "",
             "主人按下了暂停，想听你说说这一段。你想说什么就在聊天里自然地说；",
-            "想把停靠位置记下来可以调用 chronicle_screening_comment；",
-            "准备好继续时调用 chronicle_screening_resume。",
+            "留手记和继续放映都可以在放映厅界面操作。",
         ]
         return "\n".join(line for line in lines if line is not None)
 

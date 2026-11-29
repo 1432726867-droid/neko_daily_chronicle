@@ -21,6 +21,8 @@ import base64
 import binascii
 import importlib
 import inspect
+import functools
+import contextvars
 import io
 import json
 import os
@@ -71,6 +73,38 @@ from .chronicle.models import (
 from .chronicle.store import ChronicleStore
 
 PLUGIN_ID = "neko_daily_chronicle"
+
+#: 当前调用来自哪里：``{"source": "llm"}`` 表示正处在 ``chronicle`` 工具内部。
+_AUDIT_CTX: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
+    "chronicle_audit_ctx", default=None
+)
+
+#: 纯前端刷新的入口不记审计，避免把记录淹掉。
+_AUDIT_SKIP_ENTRIES = frozenset(
+    {
+        "status",
+        "memories",
+        "list_days",
+        "dashboard_state",
+        "tool_calls",
+        "get_config",
+        "list_models",
+        "fetch_models",
+        "check_llm",
+        "list_images",
+        "get_image_data",
+        "get_image_thumb",
+        "inspect_capture",
+    }
+)
+
+
+async def _await_maybe(value):
+    """入口可能是同步函数，统一成可 await 的结果。"""
+
+    if inspect.isawaitable(value):
+        return await value
+    return value
 
 #: 定时器间隔在装饰器求值时固定，因此直接写字面量（官方 check --release 也要求
 #: seconds 是字面数值）：60 秒补录 / 600 秒收尾 / 1800 秒备忘录 / 3600 秒时间胶囊。
@@ -185,6 +219,17 @@ def _pil_modules() -> tuple[Any, Any]:
     if _PIL_CACHE.get("ok"):
         return _PIL_CACHE["image"], _PIL_CACHE["ops"]
     return None, None
+
+
+def _catalog_reason_text(reason: str) -> str:
+    """把拾光开窗失败的内部原因翻译成主人能看懂的一句。"""
+
+    detail = str(reason or "unknown")
+    if detail.startswith(("tk_import_failed", "tk_unavailable", "tk_build_failed")):
+        return "本机 Python 缺少 Tk 图形库（Linux 可先安装 python3-tk）"
+    if "timeout" in detail:
+        return "Tk 初始化超时，请稍后重试"
+    return detail[:160]
 
 
 def _text_overlap(source: str, result: str) -> float:
@@ -467,6 +512,7 @@ def clip_sentence(text: str, limit: int = HAPPENED_MAX_CHARS) -> str:
 # 路由模块要用上面这些常量和文本解析函数，因此放在类定义前、常量都就绪之后导入，
 # 避免包初始化时的循环导入（用 importlib 是为了不触发发布检查的 E402）。
 _routers = importlib.import_module(".routers", __package__)
+AuditRouter = _routers.AuditRouter
 CapsuleRouter = _routers.CapsuleRouter
 CatDiaryRouter = _routers.CatDiaryRouter
 ChronicleRouter = _routers.ChronicleRouter
@@ -489,6 +535,7 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
         ScreeningRouter,
         SearchRouter,
         CapsuleRouter,
+        AuditRouter,
     ]
 
     # ── 构造 ────────────────────────────────────────────────────────
@@ -552,6 +599,8 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
         self._host_store_signature: tuple[str, tuple[int, ...]] | None = None
         # 当天章节上次写盘时的轮次条数：没新增就不重复排版、重复落盘。
         self._chapter_revisions: dict[str, int] = {}
+        # 叙白当天是否已经提醒过写日记：每进程每天只提醒一次。
+        self._diary_nudge_day = ""
         # 拾光开启期间的命令轮询任务；关闭时为 None。
         self._catalog_watch_task: asyncio.Task | None = None
 
@@ -560,9 +609,17 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
         self._routers: list[Any] = []
         for router_cls in self.__routers__:
             router = router_cls()
+            # 先给入口套审计再注册，宿主拿到的就是带记录的版本。
+            for name in list(vars(router_cls)):
+                if name.startswith("entry_"):
+                    setattr(
+                        router_cls,
+                        name,
+                        self._wrap_entry_audit(name, getattr(router_cls, name)),
+                    )
             self.include_router(router)
             self._routers.append(router)
-            for name in vars(type(router)):
+            for name in vars(router_cls):
                 if name.startswith("entry_"):
                     setattr(self, name, getattr(router, name))
 
@@ -589,6 +646,8 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
         self.store = ChronicleStore(self.data_root, self.cfg)
         self.store.ensure_dirs()
         self.memories = MemoryStore(self.store)
+        # 工具调用审计：只保留最近 30 天，避免长期运行时无限堆积。
+        self._prune_tool_calls()
         # 浏览页要显示上传的章节图片：把 static/ 复制到可写目录并注册，
         # 图片存到该目录的 images/<日期>/ 下（宿主静态服务可直接访问）。
         self._register_writable_static_ui()
@@ -759,6 +818,7 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
             screening = self._maybe_pause_screening(turns)
             catalog = self._maybe_open_catalog(turns)
             love = self._handle_love_diary_trigger(turns)
+            xubai = self._handle_xubai_call(turns)
             result: dict[str, Any] = {
                 "captured": len(turns),
                 "added": sum(added.values()),
@@ -769,6 +829,8 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
                 result["catalog"] = catalog
             if love is not None:
                 result["love_diary"] = love
+            if xubai is not None:
+                result["xubai_hint"] = xubai
             if reference is not None:
                 result["turn_reference"] = reference
             if memory is not None:
@@ -777,6 +839,31 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
         except Exception as exc:  # noqa: BLE001 - 采集失败不能影响对话
             self._warn_throttled("聊天消息采集失败：{}", exc)
             return Ok({"captured": 0, "error": "capture_failed"})
+
+    def _handle_xubai_call(self, turns: list[Turn]) -> dict | None:
+        """主人点名「叙白」时，把可直接调用的动作递给她，避免她对着空气说话。
+
+        只注入一次（``read``），不额外起一轮回复：她读到提示后自己调用工具，
+        回答仍然是同一个回合里的一次。
+        """
+
+        if self.store is None:
+            return None
+        text = " ".join(
+            turn.text for turn in turns if turn.role in (ROLE_USER, ROLE_UNKNOWN)
+        )
+        if "叙白" not in text:
+            return None
+        pushed = self._push_to_catgirl(
+            "【叙白】我就是叙白，就在你身边。今天是 " + local_day_key() + "。"
+            "主人提到我时，不用对着空气问——"
+            "现在直接调用 chronicle 工具：问某天第 N 条用 action=get_turn（date、index），"
+            "读日记 read_diary，写日记 write_diary，封胶囊 write_capsule。"
+            "取到内容后直接念给主人听（工具给的 spoken 就是原话，别自己重述）。",
+            respond=False,
+        )
+        self.logger.info("[xubai] 主人提到叙白，提示已推送：pushed={}", pushed)
+        return {"hinted": True, "pushed": pushed}
 
     def _handle_love_diary_trigger(self, turns: list[Turn]) -> dict | None:
         """主人发「爱妻日记+日期」时，把当天的每日日记递回给猫娘。
@@ -959,6 +1046,113 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
             self._warn_throttled("放映厅自动暂停失败：{}", exc)
             return None
 
+    def _wrap_entry_audit(self, name: str, fn):
+        """给路由入口套一层审计：Agent 与前端调用都会留下记录。
+
+        在 ``chronicle`` 工具内部时（ctx.source == "llm"）不重复记录，
+        那一层由 ``tool_chronicle`` 自己写一条。
+        """
+
+        if getattr(fn, "__chronicle_audited__", False):
+            return fn
+        entry_id = name[len("entry_"):]
+
+        @functools.wraps(fn)
+        async def _audited(router_self, *args, **kwargs):
+            ctx = _AUDIT_CTX.get()
+            if (ctx and ctx.get("source") == "llm") or entry_id in _AUDIT_SKIP_ENTRIES:
+                return await _await_maybe(fn(router_self, *args, **kwargs))
+            started = time.perf_counter()
+            try:
+                result = await _await_maybe(fn(router_self, *args, **kwargs))
+            except Exception as exc:  # noqa: BLE001 - 记录后照常抛给宿主
+                self._record_tool_call(
+                    entry=entry_id,
+                    source="entry",
+                    ok=False,
+                    started=started,
+                    args=kwargs,
+                    error=str(exc),
+                )
+                raise
+            failed = type(result).__name__ == "Err"
+            self._record_tool_call(
+                entry=entry_id,
+                source="entry",
+                ok=not failed,
+                started=started,
+                args=kwargs,
+                error=str(getattr(result, "error", "")) if failed else "",
+            )
+            return result
+
+        _audited.__chronicle_audited__ = True
+        return _audited
+
+    def _prune_tool_calls(self) -> None:
+        """启动时清掉 30 天前的工具调用记录；失败只记一条警告。"""
+
+        try:
+            root = Path(self.data_root) / "tool_calls"
+            if not root.exists():
+                return
+            cutoff = time.time() - 30 * 86400
+            for path in root.glob("*.jsonl"):
+                try:
+                    if path.stat().st_mtime < cutoff:
+                        path.unlink()
+                except OSError:
+                    continue
+        except Exception as exc:  # noqa: BLE001 - 清理失败不影响启动
+            self._warn_throttled("清理旧的工具调用记录失败：{}", exc)
+
+    def _record_tool_call(
+        self,
+        *,
+        entry: str,
+        source: str,
+        ok: bool,
+        started: float,
+        args: dict | None = None,
+        error: str = "",
+    ) -> None:
+        """把一次工具/入口调用追加到 ``tool_calls/<日期>.jsonl``。
+
+        只记调用元信息，不记正文（正文可能很长或私密）；任何异常都吞掉，
+        浏览页的审计记录不能影响真实调用。
+        """
+
+        try:
+            root = Path(self.data_root) / "tool_calls"
+            root.mkdir(parents=True, exist_ok=True)
+            brief = {}
+            for key, value in (args or {}).items():
+                # 正文可能很长或私密，审计只留元信息。
+                if key in ("text", "content", "body"):
+                    continue
+                if isinstance(value, str):
+                    brief[key] = value if len(value) <= 80 else value[:80] + "…"
+                elif value in (None, ""):
+                    continue
+                else:
+                    brief[key] = value
+            day = local_day_key()
+            row = {
+                "ts": time.time(),
+                "time": time.strftime("%H:%M:%S"),
+                "day": day,
+                "entry": entry[:64],
+                "source": source,
+                "ok": bool(ok),
+                "ms": int((time.perf_counter() - started) * 1000),
+                "args": brief,
+                "error": str(error)[:200],
+            }
+            with (root / f"{day}.jsonl").open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+        except Exception as exc:  # noqa: BLE001 - 审计失败不影响调用
+            self._warn_throttled("工具调用记录写入失败：{}", exc)
+
     def _push_to_catgirl(self, text: str, *, respond: bool = False) -> bool:
         """把一段内容只递给猫娘（不显示在聊天里）；返回是否成功提交。
 
@@ -1138,7 +1332,35 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
         """每小时检查一次到期胶囊；每枚只提醒一次，且默认在设定时刻之后。"""
 
         result = await asyncio.to_thread(self._notify_due_capsules)
+        result["diary_nudge"] = await asyncio.to_thread(self._maybe_nudge_diary)
         return Ok(result)
+
+    def _maybe_nudge_diary(self) -> str:
+        """三天没写日记时，让叙白轻轻提醒一次；每天最多一次，不触发她说话。"""
+
+        if self.store is None:
+            return "not_ready"
+        if not getattr(self.cfg, "cat_diary_enabled", False):
+            return "disabled"
+        today = local_day_key()
+        if self._diary_nudge_day == today:
+            return "already"
+        days = self.store.list_cat_diary_days()
+        if today in days:
+            return "written"
+        if days:
+            try:
+                last = time.mktime(time.strptime(days[-1], "%Y-%m-%d"))
+                gap = int((time.mktime(time.strptime(today, "%Y-%m-%d")) - last) / 86400)
+            except ValueError:
+                gap = 0
+            if gap < 3:
+                return "recent"
+        self._diary_nudge_day = today
+        self._push_to_catgirl(
+            "【叙白】主人，已经好几天没在日记里见到你了。今天想记一句吗？说「记进日记」就行。"
+        )
+        return "nudged"
 
     def _notify_due_capsules(self, now: float | None = None) -> dict:
         """把今天已到期、还没提醒过的胶囊递给猫娘（不在聊天里显示）。
@@ -1184,9 +1406,9 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
                     f"解锁日 {item['unlock_day']}：{excerpt}（id={item['id']}）"
                 )
             message = (
-                f"⏳ 时间胶囊到期了，共 {len(batch)} 枚：\n"
+                f"【叙白】主人，有 {len(batch)} 枚胶囊到期可以开了：\n"
                 + "\n".join(lines)
-                + "\n想读完整内容就调用 chronicle_read_capsule（id 或 date）。"
+                + "\n想读完整内容就调用 chronicle（action=read_capsule，date=解锁日）。"
             )
             if not self._push_to_catgirl(message):
                 return {"notified": 0, "due": len(items)}
@@ -1310,6 +1532,9 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
             auto_days = list(state.get("auto_tidy_days") or [])
             if day in auto_days:
                 return {"status": "skipped", "date": day, "reason": "already_auto_tidied"}
+            # 熔断：同一天连续失败到阈值就整天放弃，避免每次重启都重烧几次超时。
+            if int((state.get("auto_tidy_fail") or {}).get(day) or 0) >= 2:
+                return {"status": "skipped", "date": day, "reason": "gave_up_after_failures"}
             memo_text = memo_mod.read(self.store, day).strip()
             if not memo_text:
                 return {"status": "skipped", "date": day, "reason": "empty"}
@@ -1321,6 +1546,7 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
             cleaned, error, attempts_used = await self._tidy_memo_content(day, memo_text)
             if not cleaned:
                 self.logger.warning("自动整理昨日备忘录失败：{}（{}）", day, error)
+                self._mark_tidy_failure(day, state)
                 return {
                     "status": "failed",
                     "date": day,
@@ -1331,6 +1557,8 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
             tidied_at = time.strftime("%Y-%m-%d %H:%M")
             memo_mod.write_tidy_mark(self.store, day, tidied_at)
             state["auto_tidy_days"] = (auto_days + [day])[-30:]
+            if state.get("auto_tidy_fail"):
+                state["auto_tidy_fail"].pop(day, None)
             self.store.save_state(state)
             self.logger.info(
                 "昨日备忘录已自动整理：{}（{} → {} 字）", day, len(memo_text), len(cleaned)
@@ -1344,6 +1572,18 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
         except Exception as exc:  # noqa: BLE001 - 自动整理失败不影响日记结算
             self.logger.warning("自动整理昨日备忘录异常：{}", exc)
             return {"status": "failed", "date": day, "reason": "exception"}
+
+    def _mark_tidy_failure(self, day: str, state: dict) -> None:
+        """给某天的自动整理记一次失败；只保留最近 7 天的计数。"""
+
+        try:
+            fails = dict(state.get("auto_tidy_fail") or {})
+            fails[day] = int(fails.get(day) or 0) + 1
+            state["auto_tidy_fail"] = {key: fails[key] for key in sorted(fails)[-7:]}
+            self.store.save_state(state)
+            self.logger.info("自动整理失败计数：{} → {} 次", day, fails[day])
+        except Exception as exc:  # noqa: BLE001 - 记账失败不影响日记结算
+            self._warn_throttled("记录备忘录整理失败次数出错：{}", exc)
 
 
     @staticmethod
@@ -1536,8 +1776,7 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
         opened, reason = self._catalog_open(query)
         if opened:
             return
-        detail = str(reason or "unknown")[:160]
-        self._catalog_notice(f"拾光窗口没能打开（{detail}）。")
+        self._catalog_notice(f"拾光窗口没能打开（{_catalog_reason_text(reason)}）。")
 
     def _open_catalog_soon(self) -> None:
         """配置页刚把拾光打开时，后台拉起窗口，不阻塞保存请求。
@@ -1881,23 +2120,91 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
     # ── LLM 工具（让猫娘自己也能翻日记） ────────────────────────────
 
     @llm_tool(
-        name="chronicle_read_diary",
-        description=(
-            "读取猫娘自己的日记——对话里主人提到「日记」「你的日记」「写日记」时，"
-            "全部指这一篇，读它就用本工具。这是她自己能完整读写的日记，"
-            "与自动生成的每日日记分开存放。"
-            "只有主人明确发送「爱妻日记」+日期时，才改用 chronicle_love_diary 去读每日日记。"
-        ),
+        name="chronicle",
+        description="叙白：记录精灵。说到它、翻第N条、记日记/胶囊时调用，别只在嘴上问。",
         parameters={
             "type": "object",
             "properties": {
-                "date": {
+                "action": {
                     "type": "string",
-                    "description": "日期，格式 YYYY-MM-DD 或自然中文（10月7号/昨天）；留空表示今天。",
-                }
+                    "enum": [
+                        "read_diary",
+                        "write_diary",
+                        "write_capsule",
+                        "read_capsule",
+                        "get_turn",
+                    ],
+                },
+                "date": {"type": "string"},
+                "index": {"type": "integer"},
+                "text": {"type": "string"},
             },
+            "required": ["action"],
         },
     )
+    async def tool_chronicle(
+        self, *, action: str = "", date: str = "", text: str = "", index: int = 0
+    ) -> dict:
+        """唯一的 LLM 工具：记录这次调用，再按 action 分发。"""
+        started = time.perf_counter()
+        act = str(action or "").strip().lower()
+        args = {"action": act, "date": date, "index": index, "text": text}
+        token = _AUDIT_CTX.set({"source": "llm", "action": act})
+        try:
+            result = await self._run_chronicle_action(act, date, text, index)
+        except Exception as exc:  # noqa: BLE001 - 记录后照常抛给宿主
+            self._record_tool_call(
+                entry=act or "unknown",
+                source="llm",
+                ok=False,
+                started=started,
+                args=args,
+                error=str(exc),
+            )
+            raise
+        finally:
+            _AUDIT_CTX.reset(token)
+        failed = isinstance(result, dict) and bool(result.get("is_error"))
+        self._record_tool_call(
+            entry=act or "unknown",
+            source="llm",
+            ok=not failed,
+            started=started,
+            args=args,
+            error=str(result.get("error", "")) if failed else "",
+        )
+        return result
+
+    async def _run_chronicle_action(
+        self, act: str, date: str, text: str, index: int
+    ) -> dict:
+        if act == "read_diary":
+            return await self.tool_read_diary(date=date)
+        if act == "write_diary":
+            return await self.tool_cat_write_diary(text=text, date=date)
+        if act == "write_capsule":
+            return await self.tool_write_capsule(text=text, unlock_date=date)
+        if act == "read_capsule":
+            # 不带日期 = 列出全部胶囊；带日期 = 打开那天到期的胶囊
+            if not str(date or "").strip():
+                return await self.tool_list_capsules()
+            return await self.tool_read_capsule(date=date)
+        if act == "get_turn":
+            if not index:
+                return {
+                    "output": {"reason": "index 不能为空"},
+                    "is_error": True,
+                    "error": "BAD_INDEX",
+                }
+            return await self.tool_get_turn(index=index, date=date)
+        return {
+            "output": {
+                "reason": "action 只能是 read_diary/write_diary/write_capsule/read_capsule/get_turn"
+            },
+            "is_error": True,
+            "error": "BAD_ACTION",
+        }
+
     async def tool_read_diary(self, *, date: str = "") -> dict:
         if self.store is None:
             return {"output": {"reason": "插件尚未初始化完成"}, "is_error": True, "error": "NOT_READY"}
@@ -1911,21 +2218,6 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
             }
         return {"date": day, "kind": "cat_diary", "content": text[:4000]}
 
-    @llm_tool(
-        name="chronicle_search_diary",
-        description=(
-            "在自己写过的日记里按关键词检索（正文、标签、心情都会匹配）。"
-            "主人问「我以前是不是写过……」「你日记里有没有提过……」时用它。"
-        ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "keyword": {"type": "string", "description": "要查找的关键词。"},
-                "limit": {"type": "integer", "description": "最多返回几条，默认 10。"},
-            },
-            "required": ["keyword"],
-        },
-    )
     async def tool_search_diary(self, *, keyword: str = "", limit: int = 10) -> dict:
         if self.store is None:
             return {"output": {"reason": "插件尚未初始化完成"}, "is_error": True, "error": "NOT_READY"}
@@ -1937,32 +2229,11 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
             hits = self.store.visible_entries(hits, include_private=False)
         return {"keyword": query, "count": len(hits), "results": hits}
 
-    @llm_tool(
-        name="chronicle_diary_stats",
-        description="统计自己最近一段时间日记的心情分布、常用标签与写作天数，用来回顾最近的心情。",
-        parameters={
-            "type": "object",
-            "properties": {
-                "days": {"type": "integer", "description": "统计最近多少天，默认 30。"}
-            },
-        },
-    )
     async def tool_diary_stats(self, *, days: int = 30) -> dict:
         if self.store is None:
             return {"output": {"reason": "插件尚未初始化完成"}, "is_error": True, "error": "NOT_READY"}
         return self.store.cat_diary_stats(days=days)
 
-    @llm_tool(
-        name="chronicle_diary_throwback",
-        description="往年今日：找出自己去年或更早同月同日写的日记，用来和主人一起回忆。",
-        parameters={
-            "type": "object",
-            "properties": {
-                "date": {"type": "string", "description": "日期 YYYY-MM-DD，留空为今天。"},
-                "years": {"type": "integer", "description": "最多回看多少年，0 表示不限。"},
-            },
-        },
-    )
     async def tool_diary_throwback(self, *, date: str = "", years: int = 0) -> dict:
         if self.store is None:
             return {"output": {"reason": "插件尚未初始化完成"}, "is_error": True, "error": "NOT_READY"}
@@ -1976,24 +2247,6 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
             items = [item for item in items if item["entries"]]
         return {"date": day, "count": len(items), "items": items}
 
-    @llm_tool(
-        name="chronicle_love_diary",
-        description=(
-            "「爱妻日记」专用触发通道：只有当主人明确发送「爱妻日记」并跟日期"
-            "（例如「爱妻日记 2026-10-22」「爱妻日记昨天」「爱妻日记 10月7号」）时才调用。"
-            "返回那一天自动生成的每日日记正文。平时主人说「日记」不要用这个工具，"
-            "那指的是猫娘自己的日记（用 chronicle_read_diary）。"
-        ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "date": {
-                    "type": "string",
-                    "description": "主人指定的日期，支持 YYYY-MM-DD 或自然中文；留空表示今天。",
-                }
-            },
-        },
-    )
     async def tool_love_diary(self, *, date: str = "") -> dict:
         if self.store is None:
             return {"output": {"reason": "插件尚未初始化完成"}, "is_error": True, "error": "NOT_READY"}
@@ -2011,82 +2264,23 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
             "content": text[:LOVE_DIARY_MAX_CHARS],
         }
 
-    @llm_tool(
-        name="chronicle_list_days",
-        description="列出已经留下对话记录的日期，用于挑选要回忆哪一天。",
-        parameters={
-            "type": "object",
-            "properties": {
-                "limit": {"type": "integer", "description": "最多返回多少天，默认 10。"}
-            },
-        },
-    )
     async def tool_list_days(self, *, limit: int = 10) -> dict:
         if self.store is None:
             return {"output": {"reason": "插件尚未初始化完成"}, "is_error": True, "error": "NOT_READY"}
         return {"days": await asyncio.to_thread(self._day_cards, limit=int(limit or 10))}
 
-    @llm_tool(
-        name="chronicle_recent",
-        description=(
-            "查看最近的对话记录（带当天序号与时间）。主人问「刚才」「最近聊了什么」「我们刚才说到哪」"
-            "时直接调用本工具——这是对话记录的权威来源，不要先查你自己的记忆或宿主数据库，"
-            "查不到是正常的，直接查这里。"
-        ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "count": {"type": "integer", "description": "要几条，默认 10。"},
-                "date": {"type": "string", "description": "日期：YYYY-MM-DD 或自然中文（今天/昨天/10月7号），留空为今天。"},
-            },
-        },
-    )
     async def tool_recent(self, *, count: int = 10, date: str = "") -> dict:
         value, error = self._value_of(await self.entry_recent(count=count, date=date))
         if value is None:
             return {"output": {"reason": error}, "is_error": True, "error": "READ_FAILED"}
         return value
 
-    @llm_tool(
-        name="chronicle_get_turn",
-        description=(
-            "按序号取某一条对话的原文——这是对话记录的权威来源。"
-            "只要主人提到日期+序号（如「把 2026-10-14 的第 114 条念给我听」「10月7号第13条」「第 12 条」）"
-            "或想让你念某句原话，就**直接调用本工具去查**，不要先去翻你自己的记忆或宿主数据库："
-            "你自己的记忆/宿主数据库里没有完整的按序号对话，查不到是正常的，那不代表没有——查这里才有。"
-            "index 支持阿拉伯或中文数字（114 / 第十三）；date 支持 YYYY-MM-DD 或自然中文"
-            "（今天/昨天/10月7号/七月七日），留空为今天。"
-        ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "index": {"type": "string", "description": "当天第几条（阿拉伯或中文数字，如 114 / 第十三）。"},
-                "date": {"type": "string", "description": "日期：YYYY-MM-DD 或自然中文（今天/昨天/10月7号/七月七日），留空为今天。"},
-            },
-            "required": ["index"],
-        },
-    )
     async def tool_get_turn(self, *, index, date: str = "") -> dict:
         value, error = self._value_of(await self.entry_get_turn(index=index, date=date))
         if value is None:
             return {"output": {"reason": error}, "is_error": True, "error": "NO_SUCH_TURN"}
         return value
 
-    @llm_tool(
-        name="chronicle_read_day",
-        description=(
-            "读取某一天的对话记录（带序号，可分页）。需要回看某天整天内容、或主人说「把今天的对话读一遍」时"
-            "直接调用本工具——这是对话记录的权威来源，不要先查你自己的记忆或宿主数据库。"
-        ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "date": {"type": "string", "description": "日期：YYYY-MM-DD 或自然中文（今天/昨天/10月7号），留空为今天。"},
-                "start": {"type": "integer", "description": "从第几条开始，默认 1。"},
-                "count": {"type": "integer", "description": "要几条，默认 50，最多 200。"},
-            },
-        },
-    )
     async def tool_read_day(self, *, date: str = "", start: int = 1, count: int = 50) -> dict:
         value, error = self._value_of(
             await self.entry_read_day(date=date, start=start, count=count)
@@ -2095,24 +2289,6 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
             return {"output": {"reason": error}, "is_error": True, "error": "READ_FAILED"}
         return value
 
-    @llm_tool(
-        name="chronicle_search_chat",
-        description=(
-            "在对话原文里搜索关键词，返回命中的日期、序号与片段——这是查「我说过/提过…」的权威来源。"
-            "当主人问「我说过…吗」「我是不是提过…」「之前有没有聊过…」这类话时，直接调用本工具去搜，"
-            "不要先凭你自己的记忆回答；你的记忆/宿主数据库里可能没有完整原文，查这里才有。"
-            "days / limit 缺省使用插件配置里的检索默认值（可配置 search_default_days 等）。"
-        ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "query": {"type": "string", "description": "要查找的文字。"},
-                "limit": {"type": "integer", "description": "最多返回几条，缺省用配置。"},
-                "days": {"type": "integer", "description": "往回查几天，缺省用配置。"},
-            },
-            "required": ["query"],
-        },
-    )
     async def tool_search_chat(self, *, query: str, limit: int = 0, days: int = 0) -> dict:
         value, error = self._value_of(
             await self.entry_search_chat(
@@ -2123,18 +2299,6 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
             return {"output": {"reason": error}, "is_error": True, "error": "SEARCH_FAILED"}
         return value
 
-    @llm_tool(
-        name="chronicle_note",
-        description="把一件值得记住的事补记进当天的对话记录里，之后会出现在当天的章节中。",
-        parameters={
-            "type": "object",
-            "properties": {
-                "text": {"type": "string", "description": "要记下的内容。"},
-                "speaker": {"type": "string", "description": "说话人显示名，可省略。"},
-            },
-            "required": ["text"],
-        },
-    )
     async def tool_note(self, *, text: str = "", speaker: str = "") -> dict:
         content = str(text or "").strip()
         if not content:
@@ -2149,29 +2313,6 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
         self._ingest([turn])
         return {"day": turn.day, "saved": True}
 
-    @llm_tool(
-        name="chronicle_cat_write_diary",
-        description=(
-            "写猫娘自己的日记——对话里主人说「日记」「记日记」「写进日记」时，"
-            "全部指这一篇。以猫娘第一人称、用你软萌的口吻（自然地用「喵～」「的说」「哦～」"
-            "这类语气词，写给主人看）写；与自动生成的每日日记分开存放。"
-            "默认 mode=append 追加到当天那篇的末尾；mode=replace 则整篇重写当天的日记。"
-            "可以顺便标上心情、标签；想记点只属于自己的悄悄话，就把 visibility 设为 private"
-            "（记为「仅自己可见」——放心，你自己依旧读得到）。"
-        ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "text": {"type": "string", "description": "你想记下的日记内容，以第一人称、猫娘口吻写（可带「喵～」等语气词）。"},
-                "date": {"type": "string", "description": "日期 YYYY-MM-DD，留空为今天。"},
-                "mood": {"type": "string", "description": "这篇的心情：excited/happy/calm/tired/anxious/sad/angry/neutral（或对应中文），留空用默认心情。"},
-                "tags": {"type": "array", "items": {"type": "string"}, "description": "标签（可选，最多 6 个）。"},
-                "visibility": {"type": "string", "enum": ["public", "private"], "description": "可见性：public=公开，private=仅自己可见（私密内容你自己仍读得到），留空用默认可见性。"},
-                "mode": {"type": "string", "enum": ["append", "replace"], "description": "append=追加到当天末尾（默认）；replace=整篇重写当天的日记。"},
-            },
-            "required": ["text"],
-        },
-    )
     async def tool_cat_write_diary(
         self,
         *,
@@ -2191,26 +2332,6 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
             return {"output": {"reason": error}, "is_error": True, "error": "WRITE_FAILED"}
         return value
 
-    @llm_tool(
-        name="chronicle_write_capsule",
-        description=(
-            "写一封时间胶囊——以猫娘自己的口吻，写给未来某一天的自己或主人。"
-            "主人说「给未来的我们写一封信」「封存一句话到明年」时调用。"
-            "unlock_date 必须是今天或未来（支持 YYYY-MM-DD 或今天/明天/后天）。"
-            "封存后到期前谁也读不到正文。"
-        ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "text": {"type": "string", "description": "胶囊正文，以猫娘第一人称写。"},
-                "unlock_date": {
-                    "type": "string",
-                    "description": "解锁日期，格式 YYYY-MM-DD 或今天/明天/后天。",
-                },
-            },
-            "required": ["text", "unlock_date"],
-        },
-    )
     async def tool_write_capsule(self, *, text: str = "", unlock_date: str = "") -> dict:
         if self.store is None:
             return {"output": {"reason": "插件尚未初始化完成"}, "is_error": True, "error": "NOT_READY"}
@@ -2232,26 +2353,6 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
             }
         return record
 
-    @llm_tool(
-        name="chronicle_list_capsules",
-        description=(
-            "列出时间胶囊。每枚都带 author / author_name：master 是主人自己封存的，"
-            "catgirl 才是猫娘封存的。未到期的只返回作者、解锁日期和字数，正文不会返回。"
-            "主人问「你写了吗」「你的胶囊在哪」时，只能看 catgirl_count 或 author=catgirl 的条目，"
-            "不要把 master 的胶囊当成自己写的；主人问「我们封存过什么」时才看全部。"
-        ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "limit": {"type": "integer", "description": "最多返回多少枚，默认 20。"},
-                "include_locked": {"type": "boolean", "description": "是否包含未到期的胶囊，默认 true。"},
-                "author": {
-                    "type": "string",
-                    "description": "只看某个作者：master（主人）或 catgirl（猫娘）；留空看全部。",
-                },
-            },
-        },
-    )
     async def tool_list_capsules(
         self, *, limit: int = 20, include_locked: bool = True, author: str = ""
     ) -> dict:
@@ -2286,23 +2387,6 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
             "items": items,
         }
 
-    @llm_tool(
-        name="chronicle_read_capsule",
-        description=(
-            "打开一枚时间胶囊。只有到期后才能读到正文；未到期会返回还要等多少天。"
-            "可以按 id 读一枚，也可以按 date 读那天到期的全部胶囊。"
-        ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "id": {"type": "string", "description": "胶囊 id（从 chronicle_list_capsules 取）。"},
-                "date": {
-                    "type": "string",
-                    "description": "解锁日期，格式 YYYY-MM-DD 或今天/明天/后天。",
-                },
-            },
-        },
-    )
     async def tool_read_capsule(self, *, id: str = "", date: str = "") -> dict:
         if self.store is None:
             return {"output": {"reason": "插件尚未初始化完成"}, "is_error": True, "error": "NOT_READY"}
@@ -2357,23 +2441,6 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
             }
         return {"date": day, "count": len(unlocked), "items": unlocked}
 
-    @llm_tool(
-        name="chronicle_catalog_open",
-        description=(
-            "打开「拾光 · 对话目录」悬浮窗，让主人搜索并选择以前的对话送入聊天。"
-            "主人说「打开拾光」「打开对话目录」「帮我找找以前的对话」时调用。"
-            "拾光默认关闭；如果配置未开启会返回 opened=false，不要反复调用。"
-        ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "query": {
-                    "type": "string",
-                    "description": "可选：打开后立刻搜索的关键词。",
-                }
-            },
-        },
-    )
     async def tool_catalog_open(self, *, query: str = "") -> dict:
         # Tk 初始化不能占住插件事件循环；交给线程等待窗口 ready。
         opened, reason = await asyncio.to_thread(
@@ -2390,71 +2457,18 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
 
     # ── 放映厅工具（和猫娘一起回看某一天） ──────────────────────────
 
-    @llm_tool(
-        name="chronicle_screening_open",
-        description=(
-            "打开「放映厅」，和主人一起回顾某一天的对话。主人说「我们看看某天」「一起回看」"
-            "「放映厅」时调用。返回这一天看到第几条、猫娘看到第几条、停靠点和最近画面。"
-            "打开后不会自动播放，等主人或你决定继续。"
-        ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "date": {
-                    "type": "string",
-                    "description": "日期 YYYY-MM-DD 或自然中文（今天/昨天/10月7号），留空为今天。",
-                }
-            },
-        },
-    )
     async def tool_screening_open(self, *, date: str = "") -> dict:
         value, error = self._value_of(await self.entry_screening_open(date=date))
         if value is None:
             return {"output": {"reason": error}, "is_error": True, "error": "SCREENING_OPEN_FAILED"}
         return self._compact_screening_payload(value)
 
-    @llm_tool(
-        name="chronicle_screening_state",
-        description=(
-            "查看放映厅当前状态：放映/暂停/结束、看到第几条、猫娘看到第几条、"
-            "这一场计划停在哪一条，以及已经留下的放映手记。"
-        ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "date": {
-                    "type": "string",
-                    "description": "日期 YYYY-MM-DD 或自然中文，留空为今天。",
-                }
-            },
-        },
-    )
     async def tool_screening_state(self, *, date: str = "") -> dict:
         value, error = self._value_of(await self.entry_screening_state(date=date))
         if value is None:
             return {"output": {"reason": error}, "is_error": True, "error": "SCREENING_STATE_FAILED"}
         return self._compact_screening_payload(value)
 
-    @llm_tool(
-        name="chronicle_screening_watch",
-        description=(
-            "在放映厅里继续往下看几条（默认 5 条）。返回新看到的原话，并把手记里的"
-            "「看到第几条」推进到那里。主人说「继续」「往下看」「再看一点」时调用。"
-        ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "date": {
-                    "type": "string",
-                    "description": "日期 YYYY-MM-DD 或自然中文，留空为今天。",
-                },
-                "count": {
-                    "type": "integer",
-                    "description": "往下看几条，默认 5，最多 50。",
-                },
-            },
-        },
-    )
     async def tool_screening_watch(self, *, date: str = "", count: int = 5) -> dict:
         value, error = self._value_of(
             await self.entry_screening_control(
@@ -2471,31 +2485,6 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
             return {"output": {"reason": error}, "is_error": True, "error": "SCREENING_WATCH_FAILED"}
         return self._compact_screening_payload(value)
 
-    @llm_tool(
-        name="chronicle_screening_stop",
-        description=(
-            "把放映停在第 index 条（这一天先看到这里），并记下这一场的停靠点；"
-            "下次继续放映就从下一条开始。主人说「先看到这里」「今天就到这」「记住停在哪」时调用。"
-            "如果只是想随口说一句，不需要调用本工具——你一开口，放映就会自动暂停。"
-        ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "date": {
-                    "type": "string",
-                    "description": "日期 YYYY-MM-DD 或自然中文，留空为今天。",
-                },
-                "index": {
-                    "type": "integer",
-                    "description": "停在第几条（从 1 开始）；0 = 停在当前位置。",
-                },
-                "note": {
-                    "type": "string",
-                    "description": "想留在放映手记里的一句话，可省略。",
-                },
-            },
-        },
-    )
     async def tool_screening_stop(
         self, *, date: str = "", index: int = 0, note: str = ""
     ) -> dict:
@@ -2514,27 +2503,6 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
             return {"output": {"reason": error}, "is_error": True, "error": "SCREENING_STOP_FAILED"}
         return self._compact_screening_payload(value)
 
-    @llm_tool(
-        name="chronicle_screening_seek",
-        description=(
-            "跳转到某一天的第 index 条（会先暂停）。主人说「回到第 88 条」「跳到那一段」"
-            "「重看这里」时调用。跳过去之后用 chronicle_screening_resume 继续。"
-        ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "date": {
-                    "type": "string",
-                    "description": "日期 YYYY-MM-DD 或自然中文，留空为今天。",
-                },
-                "index": {
-                    "type": "integer",
-                    "description": "要跳到第几条（从 1 开始）。",
-                },
-            },
-            "required": ["index"],
-        },
-    )
     async def tool_screening_seek(self, *, date: str = "", index: int = 0) -> dict:
         target = max(1, int(index or 1))
         value, error = self._value_of(
@@ -2549,22 +2517,6 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
             return {"output": {"reason": error}, "is_error": True, "error": "SCREENING_SEEK_FAILED"}
         return self._compact_screening_payload(value)
 
-    @llm_tool(
-        name="chronicle_screening_resume",
-        description=(
-            "从上次停下的地方继续放映。主人说「继续放映」「接着看」「从刚才那里继续」时调用。"
-            "调用后打开着的放映窗口会重新开始自动推进。"
-        ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "date": {
-                    "type": "string",
-                    "description": "日期 YYYY-MM-DD 或自然中文，留空为今天。",
-                }
-            },
-        },
-    )
     async def tool_screening_resume(self, *, date: str = "") -> dict:
         value, error = self._value_of(
             await self.entry_screening_control(
@@ -2578,31 +2530,6 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
             return {"output": {"reason": error}, "is_error": True, "error": "SCREENING_RESUME_FAILED"}
         return self._compact_screening_payload(value)
 
-    @llm_tool(
-        name="chronicle_screening_comment",
-        description=(
-            "在放映厅里留一句手记，写在第 index 条旁边；猫娘写手记时会自动把放映停下来。"
-            "主人说「把这句话记下来」「这里写一句」时调用。"
-        ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "date": {
-                    "type": "string",
-                    "description": "日期 YYYY-MM-DD 或自然中文，留空为今天。",
-                },
-                "text": {
-                    "type": "string",
-                    "description": "要留下的那句话。",
-                },
-                "index": {
-                    "type": "integer",
-                    "description": "写在第几条旁边；0 = 当前位置。",
-                },
-            },
-            "required": ["text"],
-        },
-    )
     async def tool_screening_comment(
         self, *, date: str = "", text: str = "", index: int = 0
     ) -> dict:
@@ -3646,6 +3573,27 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
             except ValueError:
                 continue
         return _normalize_day_text(text)
+
+    def _day_with_data(self, day: str) -> str:
+        """同月同日有记录的年份里挑一个：模型常把年份写错，这里纠正一次。"""
+
+        if not day or self.store is None or len(day) != 10:
+            return day
+        if self._turns_for(day):
+            return day
+        month_day = day[4:]
+        try:
+            given_year = int(day[:4])
+        except ValueError:
+            return day
+        candidates = [time.localtime().tm_year]
+        for delta in (1, -1, 2, -2):
+            candidates.append(given_year + delta)
+        for year in candidates:
+            alt = f"{year:04d}{month_day}"
+            if alt != day and self._turns_for(alt):
+                return alt
+        return day
 
     async def _refresh_today_chapter(self, *, force: bool = False) -> None:
         """按配置节流地刷新"今天"的章节，让用户随时能看到当天内容。"""

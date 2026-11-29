@@ -2,6 +2,9 @@
 
 只在配置开启且用户输入 ``#拾光`` 时才会导入并启动；窗口关闭后 Tk 线程结束，
 不保留定时器或后台轮询。所有 Tk 操作都在同一个线程里，外部只通过队列投递命令。
+
+跨平台约定：字体按系统可用字族挑选；Windows 专属属性（透明色、DPI）失败就跳过；
+屏幕位置用虚拟桌面坐标，避免换电脑后窗口跑到屏幕外或显示发虚。
 """
 
 from __future__ import annotations
@@ -9,10 +12,12 @@ from __future__ import annotations
 import json
 import os
 import queue
+import sys
 import threading
 import time
 import tkinter as tk
 from pathlib import Path
+from tkinter import font as tkfont
 from tkinter import ttk
 from typing import Any
 
@@ -30,10 +35,18 @@ USER = "#b9dcff"
 CAT = "#ffd7e5"
 KEY_COLOR = "#ff00ff"
 
-FONT_UI = ("Microsoft YaHei UI", 10)
-FONT_SMALL = ("Microsoft YaHei UI", 9)
-FONT_TITLE = ("Microsoft YaHei UI", 10, "bold")
-FONT_BALL = ("Microsoft YaHei UI", 14, "bold")
+#: 字体候选：优先系统自带、覆盖中文的字族；都没有就退回 Tk 默认字体。
+FONT_CANDIDATES = {
+    "win32": ("Microsoft YaHei UI", "Microsoft YaHei", "SimHei", "Segoe UI"),
+    "darwin": ("PingFang SC", "Hiragino Sans GB", "Heiti SC", "Helvetica Neue"),
+}
+FONT_CANDIDATES_OTHER = (
+    "Noto Sans CJK SC",
+    "Source Han Sans SC",
+    "WenQuanYi Micro Hei",
+    "WenQuanYi Zen Hei",
+    "DejaVu Sans",
+)
 
 #: 打包后的宿主常只带 tcl86t.dll / tk86t.dll，没带 Tcl 脚本库，
 #: 这时 ``tk.Tk()`` 会因找不到 init.tcl 直接失败。插件自带一份 8.6 的库，
@@ -53,22 +66,90 @@ def _vendor_tk_dirs() -> tuple[Path, Path] | None:
     return None
 
 
+def _host_tcl_ready() -> bool:
+    """宿主自己就有可用的 Tcl 脚本库时，不要碰 vendor，也不要改环境变量。"""
+
+    current = os.environ.get("TCL_LIBRARY", "")
+    if current:
+        # 宿主要么给对了路径，要么给的是坏路径；坏路径交给下面的 vendor 兜底。
+        return (Path(current) / "init.tcl").is_file()
+    try:
+        import _tkinter
+    except Exception:  # noqa: BLE001 - 根本没有 Tk 运行库
+        return False
+    base = Path(_tkinter.__file__).resolve().parent
+    for candidate in (
+        base / "tcl" / "tcl8.6",
+        base.parent / "tcl" / "tcl8.6",
+        base / "tcl8.6",
+        base.parent / "tcl8.6",
+    ):
+        if (candidate / "init.tcl").is_file():
+            return True
+    return False
+
+
+def _pick_font_family(root: tk.Tk) -> str:
+    """从系统实际可用的字族里挑一个覆盖中文的，挑不到就用 Tk 默认字体。"""
+
+    try:
+        available = set(tkfont.families(root))
+    except Exception:  # noqa: BLE001
+        available = set()
+    for name in FONT_CANDIDATES.get(sys.platform, FONT_CANDIDATES_OTHER):
+        if name in available:
+            return name
+    try:
+        return str(tkfont.nametofont("TkDefaultFont", root=root).actual("family"))
+    except Exception:  # noqa: BLE001
+        return "TkDefaultFont"
+
+
+def _enable_dpi_awareness() -> None:
+    """Windows 上按真实 DPI 绘图，换到缩放 125%/150% 的电脑不至于发虚。"""
+
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        return
+    except Exception:  # noqa: BLE001 - 老系统没有 shcore
+        pass
+    try:
+        import ctypes
+
+        ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _create_root() -> tk.Tk:
     """创建 Tk 根窗口。
 
-    宿主打包时常常只带 tcl86t.dll / tk86t.dll，没带 Tcl 脚本库（实测 exe 里没有
-    tcl8.6 数据），所以有自带库时先用它指路，避免先失败再重试、把初始化时间翻倍。
+    宿主自带 Tcl 脚本库时直接用；只有冻结宿主缺库时才临时指向插件自带的
+    ``vendor/tcl``，用完立刻还原环境变量，避免污染宿主进程。
     """
 
+    _enable_dpi_awareness()
+    if _host_tcl_ready():
+        return tk.Tk()
     dirs = _vendor_tk_dirs()
-    if dirs is not None:
-        tcl_dir, tk_dir = dirs
-        # 宿主没设、或设了个没有 init.tcl 的坏路径，就换成自带的那份。
-        current = os.environ.get("TCL_LIBRARY", "")
-        if not current or not (Path(current) / "init.tcl").is_file():
-            os.environ["TCL_LIBRARY"] = str(tcl_dir)
-            os.environ["TK_LIBRARY"] = str(tk_dir)
-    return tk.Tk()
+    if dirs is None:
+        return tk.Tk()
+    tcl_dir, tk_dir = dirs
+    saved = {key: os.environ.get(key) for key in ("TCL_LIBRARY", "TK_LIBRARY")}
+    os.environ["TCL_LIBRARY"] = str(tcl_dir)
+    os.environ["TK_LIBRARY"] = str(tk_dir)
+    try:
+        return tk.Tk()
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
 
 
 class CatalogWindow:
@@ -93,6 +174,12 @@ class CatalogWindow:
         self._ball: tk.Toplevel | None = None
         self._ball_canvas: tk.Canvas | None = None
         self._ball_transparent = True
+        # 字族在 Tk 根窗口就绪后按系统可用字体挑选（见 _build）。
+        self._font_ui: tuple = ("TkDefaultFont", 10)
+        self._font_small: tuple = ("TkDefaultFont", 9)
+        self._font_title: tuple = ("TkDefaultFont", 10, "bold")
+        self._font_ball: tuple = ("TkDefaultFont", 14, "bold")
+        self._font_badge: tuple = ("TkDefaultFont", 8, "bold")
         self._search_var: tk.StringVar | None = None
         self._search_entry: tk.Entry | None = None
         self._date_var: tk.StringVar | None = None
@@ -317,14 +404,27 @@ class CatalogWindow:
 
     # ── UI 构建 ─────────────────────────────────────────────────────
 
-    def _clamp_position(self, x: int, y: int, width: int, height: int) -> tuple[int, int]:
+    def _screen_bounds(self) -> tuple[int, int, int, int]:
+        """整个虚拟桌面的 (左, 上, 宽, 高)；Tk 不支持多屏时退回主屏。"""
+
         root = self._root
         if root is None:
-            return max(0, x), max(0, y)
-        sw = root.winfo_screenwidth()
-        sh = root.winfo_screenheight()
-        x = max(0, min(int(x), max(0, sw - width)))
-        y = max(0, min(int(y), max(0, sh - height)))
+            return 0, 0, 1920, 1080
+        try:
+            left = int(root.winfo_vrootx())
+            top = int(root.winfo_vrooty())
+            width = int(root.winfo_vrootwidth())
+            height = int(root.winfo_vrootheight())
+        except tk.TclError:
+            return 0, 0, int(root.winfo_screenwidth()), int(root.winfo_screenheight())
+        if width <= 1 or height <= 1:
+            return 0, 0, int(root.winfo_screenwidth()), int(root.winfo_screenheight())
+        return left, top, width, height
+
+    def _clamp_position(self, x: int, y: int, width: int, height: int) -> tuple[int, int]:
+        left, top, screen_w, screen_h = self._screen_bounds()
+        x = max(left, min(int(x), left + screen_w - width))
+        y = max(top, min(int(y), top + screen_h - height))
         return x, y
 
     def _expanded_geometry(self) -> tuple[int, int, int, int]:
@@ -334,9 +434,9 @@ class CatalogWindow:
         saved = self._state.get("expanded") if isinstance(self._state.get("expanded"), dict) else {}
         width = max(340, int(saved.get("width") or width))
         height = max(420, int(saved.get("height") or height))
-        screen_w = self._root.winfo_screenwidth() if self._root else 1920
-        x = int(saved.get("x") if saved.get("x") is not None else screen_w - width - 48)
-        y = int(saved.get("y") if saved.get("y") is not None else 80)
+        left, top, screen_w, _ = self._screen_bounds()
+        x = int(saved.get("x") if saved.get("x") is not None else left + screen_w - width - 48)
+        y = int(saved.get("y") if saved.get("y") is not None else top + 80)
         x, y = self._clamp_position(x, y, width, height)
         return x, y, width, height
 
@@ -346,14 +446,19 @@ class CatalogWindow:
         saved = self._state.get("ball") if isinstance(self._state.get("ball"), dict) else {}
         if saved.get("size"):
             size = max(48, min(96, int(saved.get("size") or size)))
-        screen_w = self._root.winfo_screenwidth() if self._root else 1920
-        screen_h = self._root.winfo_screenheight() if self._root else 1080
-        x = int(saved.get("x") if saved.get("x") is not None else screen_w - size - 24)
-        y = int(saved.get("y") if saved.get("y") is not None else screen_h - size - 80)
+        left, top, screen_w, screen_h = self._screen_bounds()
+        x = int(saved.get("x") if saved.get("x") is not None else left + screen_w - size - 24)
+        y = int(saved.get("y") if saved.get("y") is not None else top + screen_h - size - 80)
         x, y = self._clamp_position(x, y, size, size)
         return x, y, size
 
     def _build(self) -> None:
+        family = _pick_font_family(self._root) if self._root is not None else "TkDefaultFont"
+        self._font_ui = (family, 10)
+        self._font_small = (family, 9)
+        self._font_title = (family, 10, "bold")
+        self._font_ball = (family, 14, "bold")
+        self._font_badge = (family, 8, "bold")
         self._pinned = bool(
             self._state.get("pinned", getattr(self.plugin.cfg, "catalog_always_on_top", True))
         )
@@ -414,7 +519,7 @@ class CatalogWindow:
         bottom = tk.Frame(main, bg=BG)
         bottom.pack(side="bottom", fill="x", padx=12, pady=(2, 10))
         self._status = tk.Label(
-            bottom, text="准备就绪", bg=BG, fg=MUTED, font=FONT_SMALL, anchor="w"
+            bottom, text="准备就绪", bg=BG, fg=MUTED, font=self._font_small, anchor="w"
         )
         self._status.pack(side="left", fill="x", expand=True)
         self._respond_var = tk.BooleanVar(
@@ -429,7 +534,7 @@ class CatalogWindow:
             activebackground=BG,
             activeforeground=TEXT,
             selectcolor=PANEL,
-            font=FONT_SMALL,
+            font=self._font_small,
         )
         check.pack(side="left", padx=(0, 8))
         self._send_button = tk.Button(
@@ -441,7 +546,7 @@ class CatalogWindow:
             activebackground=ACCENT_DARK,
             activeforeground="#ffffff",
             relief="flat",
-            font=FONT_UI,
+            font=self._font_ui,
             padx=12,
             pady=4,
             cursor="hand2",
@@ -453,30 +558,30 @@ class CatalogWindow:
         titlebar.pack_propagate(False)
         title = tk.Label(
             titlebar,
-            text="🗂 拾光 · 对话目录",
+            text="拾光 · 对话目录",
             bg=TITLE_BG,
             fg=TEXT,
-            font=FONT_TITLE,
+            font=self._font_title,
             anchor="w",
             padx=10,
         )
         title.pack(side="left", fill="y")
         close_btn = tk.Label(
-            titlebar, text="✕", bg=TITLE_BG, fg=MUTED, font=FONT_UI, padx=10, cursor="hand2"
+            titlebar, text="×", bg=TITLE_BG, fg=MUTED, font=self._font_ui, padx=10, cursor="hand2"
         )
         close_btn.pack(side="right", fill="y")
         close_btn.bind("<Button-1>", lambda _event: self._close())
         mini_btn = tk.Label(
-            titlebar, text="—", bg=TITLE_BG, fg=MUTED, font=FONT_UI, padx=10, cursor="hand2"
+            titlebar, text="—", bg=TITLE_BG, fg=MUTED, font=self._font_ui, padx=10, cursor="hand2"
         )
         mini_btn.pack(side="right", fill="y")
         mini_btn.bind("<Button-1>", lambda _event: self._collapse())
         self._pin_label = tk.Label(
             titlebar,
-            text="📌" if self._pinned else "📍",
+            text="钉住" if self._pinned else "浮动",
             bg=TITLE_BG,
             fg=MUTED,
-            font=FONT_SMALL,
+            font=self._font_small,
             padx=6,
             cursor="hand2",
         )
@@ -500,7 +605,7 @@ class CatalogWindow:
 
         search_box = tk.Frame(main, bg=BG)
         search_box.pack(fill="x", padx=12, pady=(10, 4))
-        tk.Label(search_box, text="🔍", bg=BG, fg=ACCENT, font=FONT_UI).pack(side="left")
+        tk.Label(search_box, text="搜", bg=BG, fg=ACCENT, font=self._font_ui).pack(side="left")
         entry = tk.Entry(
             search_box,
             textvariable=self._search_var,
@@ -508,7 +613,7 @@ class CatalogWindow:
             fg=TEXT,
             insertbackground=ACCENT,
             relief="flat",
-            font=FONT_UI,
+            font=self._font_ui,
             highlightthickness=1,
             highlightbackground=LINE,
             highlightcolor=ACCENT,
@@ -524,14 +629,14 @@ class CatalogWindow:
             text="输入关键词搜索；留空看日期目录。↑↓ 选择，Enter 打开，Ctrl+F 搜索。",
             bg=BG,
             fg=MUTED,
-            font=FONT_SMALL,
+            font=self._font_small,
             anchor="w",
         )
         hint.pack(fill="x", padx=14, pady=(0, 4))
 
         filters = tk.Frame(main, bg=BG)
         filters.pack(fill="x", padx=12, pady=(0, 5))
-        tk.Label(filters, text="日期", bg=BG, fg=MUTED, font=FONT_SMALL).pack(side="left")
+        tk.Label(filters, text="日期", bg=BG, fg=MUTED, font=self._font_small).pack(side="left")
         self._date_entry = tk.Entry(
             filters,
             textvariable=self._date_var,
@@ -539,7 +644,7 @@ class CatalogWindow:
             fg=TEXT,
             insertbackground=ACCENT,
             relief="flat",
-            font=FONT_SMALL,
+            font=self._font_small,
             width=10,
             highlightthickness=1,
             highlightbackground=LINE,
@@ -548,7 +653,7 @@ class CatalogWindow:
         self._date_entry.pack(side="left", padx=(4, 10), ipady=3)
         self._date_entry.bind("<KeyRelease>", self._on_query_change)
         self._date_entry.bind("<Return>", lambda _event: self._start_search_now())
-        tk.Label(filters, text="说话人", bg=BG, fg=MUTED, font=FONT_SMALL).pack(side="left")
+        tk.Label(filters, text="说话人", bg=BG, fg=MUTED, font=self._font_small).pack(side="left")
         master_name = str(getattr(self.plugin.cfg, "master_name", "主人") or "主人")
         catgirl_name = str(getattr(self.plugin.cfg, "catgirl_name", "猫娘") or "猫娘")
         if self._speaker_var.get() not in ("全部", master_name, catgirl_name):
@@ -559,18 +664,18 @@ class CatalogWindow:
             values=("全部", master_name, catgirl_name),
             state="readonly",
             width=5,
-            font=FONT_SMALL,
+            font=self._font_small,
         )
         self._speaker_box.pack(side="left", padx=(4, 10))
         self._speaker_box.bind("<<ComboboxSelected>>", lambda _event: self._on_query_change(None))
-        tk.Label(filters, text="模板", bg=BG, fg=MUTED, font=FONT_SMALL).pack(side="left")
+        tk.Label(filters, text="模板", bg=BG, fg=MUTED, font=self._font_small).pack(side="left")
         self._template_box = ttk.Combobox(
             filters,
             textvariable=self._template_var,
             values=("引用", "话题"),
             state="readonly",
             width=4,
-            font=FONT_SMALL,
+            font=self._font_small,
         )
         self._template_box.pack(side="left", padx=(4, 0))
         self._template_box.bind("<<ComboboxSelected>>", lambda _event: self._refresh_preview())
@@ -582,7 +687,7 @@ class CatalogWindow:
             text="← 返回日期目录",
             bg=BG,
             fg=ACCENT,
-            font=FONT_SMALL,
+            font=self._font_small,
             cursor="hand2",
         )
         self._back.pack(side="left")
@@ -599,7 +704,7 @@ class CatalogWindow:
                 activebackground=BG,
                 activeforeground=TEXT,
                 relief="flat",
-                font=FONT_SMALL,
+                font=self._font_small,
                 padx=6,
                 pady=0,
                 cursor="hand2",
@@ -621,7 +726,7 @@ class CatalogWindow:
             activebackground=BG,
             activeforeground=TEXT,
             selectcolor=PANEL,
-            font=FONT_SMALL,
+            font=self._font_small,
             padx=4,
             pady=0,
             cursor="hand2",
@@ -642,7 +747,7 @@ class CatalogWindow:
             foreground=TEXT,
             rowheight=27,
             borderwidth=0,
-            font=FONT_SMALL,
+            font=self._font_small,
         )
         style.map(
             "Catalog.Treeview",
@@ -654,7 +759,7 @@ class CatalogWindow:
             background=TITLE_BG,
             foreground=ACCENT,
             relief="flat",
-            font=FONT_SMALL,
+            font=self._font_small,
         )
         self._tree = ttk.Treeview(
             tree_box,
@@ -698,7 +803,7 @@ class CatalogWindow:
             fg=TEXT,
             relief="flat",
             wrap="word",
-            font=FONT_SMALL,
+            font=self._font_small,
             padx=8,
             pady=6,
             highlightthickness=1,
@@ -712,7 +817,7 @@ class CatalogWindow:
 
         # 右下角留一个拖拽手柄：无边框窗口没法拖边框，只能自己画一个角。
         grip = tk.Label(
-            main, text="◢", bg=BG, fg=LINE, font=FONT_SMALL, cursor="bottom_right_corner"
+            main, text="◢", bg=BG, fg=LINE, font=self._font_small, cursor="bottom_right_corner"
         )
         grip.place(relx=1.0, rely=1.0, anchor="se", width=16, height=16)
         grip.bind("<ButtonPress-1>", self._resize_start)
@@ -743,7 +848,7 @@ class CatalogWindow:
             fill=ACCENT_DARK, outline="",
         )
         self._ball_canvas.create_text(
-            size / 2, size / 2, text="拾", fill="#ffffff", font=FONT_BALL
+            size / 2, size / 2, text="拾", fill="#ffffff", font=self._font_ball
         )
         self._ball_badge_bg_id = self._ball_canvas.create_oval(
             size - 24, 2, size - 2, 24,
@@ -751,7 +856,7 @@ class CatalogWindow:
         )
         self._ball_badge_id = self._ball_canvas.create_text(
             size - 13, 13, text="", fill="#ffffff",
-            font=("Microsoft YaHei UI", 8, "bold"), state="hidden",
+            font=self._font_badge, state="hidden",
         )
         self._ball_canvas.bind("<ButtonPress-1>", self._ball_press)
         self._ball_canvas.bind("<B1-Motion>", self._ball_move)
@@ -894,8 +999,9 @@ class CatalogWindow:
         new_h = max(420, start_h + (int(event.y_root) - start_y))
         left = int(window.winfo_x())
         top = int(window.winfo_y())
-        new_w = min(new_w, max(340, int(window.winfo_screenwidth()) - left))
-        new_h = min(new_h, max(420, int(window.winfo_screenheight()) - top))
+        bound_left, bound_top, bound_w, bound_h = self._screen_bounds()
+        new_w = min(new_w, max(340, bound_left + bound_w - left))
+        new_h = min(new_h, max(420, bound_top + bound_h - top))
         window.geometry(f"{new_w}x{new_h}+{left}+{top}")
 
     def _resize_end(self, _event: tk.Event) -> None:
@@ -1409,7 +1515,7 @@ class CatalogWindow:
     def _toggle_pin(self) -> None:
         self._pinned = not self._pinned
         if self._pin_label is not None:
-            self._pin_label.configure(text="📌" if self._pinned else "📍")
+            self._pin_label.configure(text="钉住" if self._pinned else "浮动")
         self._apply_topmost()
         self._save_state()
 
@@ -1491,7 +1597,7 @@ class CatalogWindow:
             selectbackground=ACCENT_DARK,
             selectforeground="#fff",
             relief="flat",
-            font=FONT_SMALL,
+            font=self._font_small,
             activestyle="none",
         )
         listbox.pack(fill="both", expand=True)
@@ -1525,11 +1631,11 @@ class CatalogWindow:
 
         tk.Button(
             buttons, text="再次送入", command=send_selected,
-            bg=ACCENT, fg="#fff", relief="flat", font=FONT_UI, padx=10, pady=4,
+            bg=ACCENT, fg="#fff", relief="flat", font=self._font_ui, padx=10, pady=4,
         ).pack(side="right")
         tk.Button(
             buttons, text="关闭", command=close_history,
-            bg=PANEL, fg=TEXT, relief="flat", font=FONT_UI, padx=10, pady=4,
+            bg=PANEL, fg=TEXT, relief="flat", font=self._font_ui, padx=10, pady=4,
         ).pack(side="right", padx=(0, 6))
         listbox.bind("<Double-1>", lambda _event: send_selected())
         self._history_window = window

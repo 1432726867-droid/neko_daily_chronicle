@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from .audit import AuditRouter
 from .capsule import CapsuleRouter
 from .cat_diary import CatDiaryRouter
 from .chronicle import ChronicleRouter
@@ -15,6 +16,7 @@ from .screening import ScreeningRouter
 from .search import SearchRouter
 
 __all__ = [
+    "AuditRouter",
     "CapsuleRouter",
     "CatDiaryRouter",
     "ChronicleRouter",

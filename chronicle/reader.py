@@ -4,7 +4,7 @@
 
 * 章节渲染（``chapter.py``）——每句前面标 ``#12``；
 * 静态浏览页（``static/index.html``）——表格里的序号列；
-* 给猫娘的工具（``chronicle_get_turn`` 等）——按序号取原文。
+* 给猫娘的 ``chronicle`` 工具（``action=get_turn``）——按序号取原文。
 
 纯函数，只依赖标准库与同包模块，便于测试。
 """

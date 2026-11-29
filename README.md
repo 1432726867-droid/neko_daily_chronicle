@@ -193,25 +193,25 @@ http://127.0.0.1:48916/plugin/neko_daily_chronicle/ui/
 
 | 工具 | 作用 |
 | --- | --- |
-| `chronicle_read_diary` | 读取猫娘自己的日记（对话里说到「日记」都指这一篇；也支持查某天） |
-| `chronicle_love_diary` | 「爱妻日记」专用触发通道：读取某天自动生成的每日日记 |
-| `chronicle_list_days` | 列出有记录的日期，用来挑要回忆哪一天 |
-| `chronicle_note` | 把一件值得记住的事补记进当天记录，之后会出现在章节里 |
-| `chronicle_recent` | 最近几条对话原文（"刚才我们聊了什么？"） |
-| `chronicle_get_turn` | 按序号取某一条原文（"把今天第 12 条念给我听"） |
-| `chronicle_read_day` | 读某天的对话区间（"把今天上午的对话读一遍"） |
-| `chronicle_search_chat` | 在对话原文里搜关键词（"我说过油菜花吗？"） |
-| `chronicle_cat_write_diary` | 猫娘把想记的事写进她自己那篇日记（追加或整篇重写） |
-| `chronicle_read_diary` | 读取猫娘自己写的日记（对话里「日记」统一指向它） |
+| `chronicle`（`action=read_diary` / `write_diary`） | 读/写猫娘自己那篇日记 |
+| `chronicle`（`action=write_capsule`） | 以猫娘口吻封存时间胶囊 |
+| `chronicle`（`action=read_capsule`） | 带日期打开那天到期的胶囊；不带日期列出全部 |
+| `chronicle`（`action=get_turn`） | 按日期+序号取一条对话原文 |
 
-这几个工具都带**序号 + 时间 + 说话人**，且单个结果有长度上限，不会一次塞爆模型上下文。
+为了节省 token，只注册这 1 个工具（按 `action` 分发）；检索、统计、拾光、放映厅等能力
+仍保留为插件入口，由面板或宿主 Agent 调用。
+
+想看猫娘到底有没有用过它：浏览页顶部的「🧚 叙白」会列出叙白每次帮忙的动作、成败与耗时
+（只记元信息，不记正文）。
+
+读回的对话都带**序号 + 时间 + 说话人**，且单个结果有长度上限，不会一次塞爆模型上下文。
 
 ### 回忆录（收藏）
 
 浏览页的「对话记录」表格里，每行的**序号前有一个勾选框**：勾选 = 收藏进回忆录，
 取消勾选 = 移出。收藏清单存到 ``data/memories.json``（内部状态，不生成可读文档）。
 面板里也有一块「回忆录」卡片，直接列出收藏，点某条会跳到那天的对话并高亮它。
-想让她把某条收藏念给你听，直接说"把 2026-10-06 第 12 条念给我听"（走 ``chronicle_get_turn``）。
+想让她把某条收藏念给你听，直接说"把 2026-10-06 第 12 条念给我听"（走 ``chronicle`` 的 ``action=get_turn``）。
 
 ### 日记（第一人称 + 立即生成按钮）
 
@@ -221,8 +221,8 @@ http://127.0.0.1:48916/plugin/neko_daily_chronicle/ui/
 - **"生成章节"不再顺带写日记**：章节按钮只生成章节；每章有独立的**「立即生成日记」**按钮。
   不点的话，过 0 点后的自动结算（``finalize_tick``）会先整理昨天的备忘录，再补上前一天的每日日记。
 - **三篇各归各的**：备忘录、每日日记、猫娘自己的日记分开存放。对话里提到「日记」
-  一律指猫娘自己那篇（``chronicle_read_diary`` / ``chronicle_cat_write_diary``）；
-  想看自动生成的每日日记，发送「爱妻日记」+日期，走 ``chronicle_love_diary`` 专用通道。
+  一律指猫娘自己那篇（``chronicle`` 的 ``read_diary`` / ``write_diary``）；
+  想看自动生成的每日日记，发送「爱妻日记」+日期，走专用通道。
 
 ---
 
@@ -257,7 +257,7 @@ http://127.0.0.1:48916/plugin/neko_daily_chronicle/ui/
 | `diary_source` | `memor` | 日记正文来源：`memor`（备忘录为主、对话为辅）/ `transcript`（只用对话） |
 | `memo_append_mode` | `tail` | 备忘录抓取：`tail`（末段锚点只追新增）/ `line` / `append` |
 | `search_default_days` | `7` | 猫娘「我说过…吗」默认往回查几天（另有 `search_default_limit` / `search_snippet_limit` / `search_include_diary`） |
-| `cat_diary_enabled` | `true` | 是否允许猫娘自己写日记（工具 `chronicle_cat_write_diary` / `chronicle_read_diary` / `chronicle_search_diary` / `chronicle_diary_stats` / `chronicle_diary_throwback`） |
+| `cat_diary_enabled` | `true` | 是否允许猫娘自己写日记（工具 `chronicle` 的 `read_diary` / `write_diary`；检索与统计走插件入口） |
 | `cat_diary_dir` | `neko_diary` | 猫娘日记存放目录：`<日期>.md` 是阅读视图，`.entries/<日期>.json` 是条目化数据源（每段一条，带 id/时间/心情/标签/可见性，可单独修改或删除）；旧版仅有 Markdown 时首次读取会自动迁移 |
 | `cat_diary_default_mood` / `cat_diary_default_visibility` | `neutral` / `public` | 猫娘写日记时未指定心情/可见性所用的默认值 |
 | `cat_diary_private_readable` | `true` | 浏览页与检索是否能看到猫娘标了「仅自己可见」的私密日记（猫娘自己始终读得到） |
@@ -347,8 +347,7 @@ python tools/make_demo.py
 
 * 插件在宿主里加载并运行：宿主日志收集到 19 个运行时入口、2 个定时器
   （`harvest_tick` 60s / `finalize_tick` 600s）、`capture_chat` 消息处理器、
-  7 个 LLM 工具（`chronicle_read_diary` / `chronicle_list_days` / `chronicle_note` /
-  `chronicle_recent` / `chronicle_get_turn` / `chronicle_read_day` / `chronicle_search_chat`）
+  7 个 LLM 工具（现合并为 1 个 `chronicle`，按 `action` 分发读/写日记、胶囊与按序号取原文）
   与 Hosted UI context `dashboard`；
 * 面板、说明页与**静态浏览页**都被宿主接受：`ui/panel.tsx` 编译通过，`warnings` 为空，
   `ui-info` 报告 `has_ui: true`、`ui_path: /plugin/neko_daily_chronicle/ui/`（该地址返回 200，

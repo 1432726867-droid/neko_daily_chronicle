@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import random
 import time
 
 from plugin.sdk.plugin import Err, Ok, SdkError, plugin_entry, tr, ui
@@ -10,7 +11,16 @@ from plugin.sdk.shared.core.router import PluginRouter
 
 from .. import _parse_turn_index
 from ..chronicle import reader as reader_mod
-from ..chronicle.models import Turn, local_day_key
+from ..chronicle.models import ROLE_USER, Turn, local_day_key
+
+#: 叙白翻不到记录时的呆萌回答，随机挑一条，避免宿主弹「任务执行失败」。
+NOT_FOUND_REPLIES = (
+    "唔……我没查到呢，这条好像躲起来了",
+    "没找到这条记录呢，是不是记错日期啦",
+    "咦？翻遍了也没看见这一条呀",
+    "呜……这一页记录本上没写这条呢",
+    "我戳了戳记录本，这条不在里面呢",
+)
 
 
 class SearchRouter(PluginRouter):
@@ -47,6 +57,8 @@ class SearchRouter(PluginRouter):
             return Err(SdkError("插件尚未初始化完成"))
         wanted = self.main_plugin._normalize_day(date)
         day = wanted or local_day_key()
+        if wanted:
+            day = self.main_plugin._day_with_data(day)
         turns = self.main_plugin._turns_for(day)
         if not turns and not wanted:
             latest = self.main_plugin.store.list_raw_days()
@@ -85,19 +97,28 @@ class SearchRouter(PluginRouter):
             },
             "required": ["index"],
         },
-        llm_result_fields=["index", "time", "speaker", "text", "date"],
+        llm_result_fields=["index", "time", "speaker", "text", "date", "spoken", "found"],
     )
     async def entry_get_turn(self, index: int = 0, date: str = "", **_):
         if self.main_plugin.store is None:
             return Err(SdkError("插件尚未初始化完成"))
         day = self.main_plugin._normalize_day(date) or self.main_plugin._panel_day or local_day_key()
+        day = self.main_plugin._day_with_data(day)
         turns = self.main_plugin._turns_for(day)
         # 兼容"13""第十三""第13条""最后一条""倒数第二条"
         wanted = _parse_turn_index(index, len(turns)) or 0
         found = reader_mod.find_turn(turns, wanted)
         if found is None:
-            return Err(
-                SdkError(f"{day} 没有第 {wanted} 条记录（这一天共 {len(turns)} 条）")
+            # 找不到不算失败：叙白用呆萌口吻回一句，宿主不会弹「任务执行失败」。
+            return Ok(
+                {
+                    "date": day,
+                    "index": wanted,
+                    "total": len(turns),
+                    "found": False,
+                    "spoken": random.choice(NOT_FOUND_REPLIES),
+                    "note": f"{day} 这一天共 {len(turns)} 条记录",
+                }
             )
         position, turn = found
         row = reader_mod.turn_row(
@@ -108,6 +129,9 @@ class SearchRouter(PluginRouter):
             text_limit=reader_mod.SINGLE_TEXT_LIMIT,
         )
         row["total"] = len(turns)
+        row["found"] = True
+        # 念原文的口吻：哥哥说的 → 「哥哥说过…」；猫娘自己说的 → 「你说过…」。
+        row["spoken"] = f"{'哥哥' if turn.role == ROLE_USER else '你'}说过「{row.get('text') or ''}」"
         return Ok(row)
 
     @plugin_entry(
@@ -142,6 +166,7 @@ class SearchRouter(PluginRouter):
         if self.main_plugin.store is None:
             return Err(SdkError("插件尚未初始化完成"))
         day = self.main_plugin._normalize_day(date) or self.main_plugin._panel_day or local_day_key()
+        day = self.main_plugin._day_with_data(day)
         turns = self.main_plugin._turns_for(day)
         rows = reader_mod.day_rows(
             turns,
