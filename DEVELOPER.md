@@ -295,6 +295,7 @@ python tools/package_plugin.py    # 同步源码 → 调宿主打包 → 校验�
 
 | 日期 | 版本 | 改动摘要 | 涉及文件 |
 | --- | --- | --- | --- |
+| 2026-11-29 | 0.2.0 | **精简**：删除 9 个未注册的 `tool_*` 包装（`tool_search_diary` / `tool_diary_stats` / `tool_diary_throwback` / 7 个 `tool_screening_*`）、只被它们使用的 `_compact_screening_payload`，以及 2 个未引用的 store 方法（`read_screening_review` / `has_cat_diary`）；清理 `.tmp-tests` 等缓存产物；新增 `AGENTS.md` 改动导航、`.gitignore` 补缓存目录 | `__init__.py`、`chronicle/store.py`、`routers/screening.py`、`tests/test_entry_smoke.py`、`.gitignore`、`AGENTS.md` |
 | 2026-11-29 | 0.2.0 | **体验**：叙白查不到记录时不再返回 `Err`（宿主会弹「任务执行失败」），改为 `Ok` + 随机一句呆萌回复（`NOT_FOUND_REPLIES`）并带 `note`（当天共几条）；查到原文时附带 `spoken`——哥哥说的念作「哥哥说过「原文」」，猫娘自己说的念作「你说过「原文」」，她直接念一次即可 | `routers/search.py`、`tests/test_entry_smoke.py` |
 | 2026-11-29 | 0.2.0 | **修复**：主人点名「叙白」时的提示改回 `read`（原来 `respond=True` 会额外起一轮，出现「问叙白 → 再回一条」的双回复）；现在只注入一次，她在同一回合里调用工具作答 | `__init__.py` |
 | 2026-11-29 | 0.2.0 | **性能**：备忘录自动整理加失败熔断——`state["auto_tidy_fail"]` 按天记失败次数，同一天失败 2 次后整天跳过，避免每次重启都重烧 3 次超时；成功时清零 | `__init__.py` |

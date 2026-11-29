@@ -154,9 +154,6 @@ class ChronicleStore:
             self._atomic_write(path, markdown)
             return path
 
-    def read_screening_review(self, day: str) -> str | None:
-        return self.read_text(self.screening_review_path(day))
-
     def load_screening(self, day: str) -> dict:
         """读取某天的放映状态；没有或损坏时返回空字典。"""
 
@@ -661,9 +658,6 @@ class ChronicleStore:
         if entries and text is None:
             return self._render_cat_markdown(day, entries)
         return text
-
-    def has_cat_diary(self, day: str) -> bool:
-        return bool(self.cat_diary_entries(day))
 
     def append_cat_diary(
         self,

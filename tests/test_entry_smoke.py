@@ -1274,9 +1274,19 @@ class PluginSmokeTests(unittest.TestCase):
         self.assertEqual(resumed.value["session"]["stop_at"], 0)
         self.assertEqual(resumed.value["session"]["status"], "playing")
 
-        watched = asyncio.run(self.plugin.tool_screening_watch(date=day, count=2))
-        self.assertEqual(watched["session"]["cursor"], 4)
-        self.assertEqual(watched["session"]["cat_cursor"], 4)
+        watched = asyncio.run(
+            self.plugin.entry_screening_control(
+                date=day,
+                action="advance",
+                count=2,
+                mode="line",
+                auto=False,
+                driver="",
+                who="catgirl",
+            )
+        )
+        self.assertEqual(watched.value["session"]["cursor"], 4)
+        self.assertEqual(watched.value["session"]["cat_cursor"], 4)
 
         invited = asyncio.run(self.plugin.entry_screening_invite(date=day))
         self.assertTrue(invited.value["invited"])

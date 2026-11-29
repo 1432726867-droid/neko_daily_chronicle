@@ -2218,35 +2218,6 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
             }
         return {"date": day, "kind": "cat_diary", "content": text[:4000]}
 
-    async def tool_search_diary(self, *, keyword: str = "", limit: int = 10) -> dict:
-        if self.store is None:
-            return {"output": {"reason": "插件尚未初始化完成"}, "is_error": True, "error": "NOT_READY"}
-        query = str(keyword or "").strip()
-        if not query:
-            return {"output": {"reason": "keyword 不能为空"}, "is_error": True, "error": "EMPTY_KEYWORD"}
-        hits = await asyncio.to_thread(self.store.search_cat_diary, query, limit=limit)
-        if not self.cfg.cat_diary_private_readable:
-            hits = self.store.visible_entries(hits, include_private=False)
-        return {"keyword": query, "count": len(hits), "results": hits}
-
-    async def tool_diary_stats(self, *, days: int = 30) -> dict:
-        if self.store is None:
-            return {"output": {"reason": "插件尚未初始化完成"}, "is_error": True, "error": "NOT_READY"}
-        return self.store.cat_diary_stats(days=days)
-
-    async def tool_diary_throwback(self, *, date: str = "", years: int = 0) -> dict:
-        if self.store is None:
-            return {"output": {"reason": "插件尚未初始化完成"}, "is_error": True, "error": "NOT_READY"}
-        day = self._normalize_day(date) or local_day_key()
-        items = await asyncio.to_thread(self.store.cat_diary_throwback, day=day, years=years)
-        if not self.cfg.cat_diary_private_readable:
-            for item in items:
-                item["entries"] = self.store.visible_entries(
-                    item.get("entries") or [], include_private=False
-                )
-            items = [item for item in items if item["entries"]]
-        return {"date": day, "count": len(items), "items": items}
-
     async def tool_love_diary(self, *, date: str = "") -> dict:
         if self.store is None:
             return {"output": {"reason": "插件尚未初始化完成"}, "is_error": True, "error": "NOT_READY"}
@@ -2455,93 +2426,6 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
             )
         return payload
 
-    # ── 放映厅工具（和猫娘一起回看某一天） ──────────────────────────
-
-    async def tool_screening_open(self, *, date: str = "") -> dict:
-        value, error = self._value_of(await self.entry_screening_open(date=date))
-        if value is None:
-            return {"output": {"reason": error}, "is_error": True, "error": "SCREENING_OPEN_FAILED"}
-        return self._compact_screening_payload(value)
-
-    async def tool_screening_state(self, *, date: str = "") -> dict:
-        value, error = self._value_of(await self.entry_screening_state(date=date))
-        if value is None:
-            return {"output": {"reason": error}, "is_error": True, "error": "SCREENING_STATE_FAILED"}
-        return self._compact_screening_payload(value)
-
-    async def tool_screening_watch(self, *, date: str = "", count: int = 5) -> dict:
-        value, error = self._value_of(
-            await self.entry_screening_control(
-                date=date,
-                action="advance",
-                count=max(1, min(int(count or 5), 50)),
-                mode="line",
-                auto=False,
-                driver="",
-                who="catgirl",
-            )
-        )
-        if value is None:
-            return {"output": {"reason": error}, "is_error": True, "error": "SCREENING_WATCH_FAILED"}
-        return self._compact_screening_payload(value)
-
-    async def tool_screening_stop(
-        self, *, date: str = "", index: int = 0, note: str = ""
-    ) -> dict:
-        target = max(0, int(index or 0))
-        value, error = self._value_of(
-            await self.entry_screening_control(
-                date=date,
-                action="pause",
-                to=target,
-                stop_at=target,
-                note=str(note or ""),
-                who="catgirl",
-            )
-        )
-        if value is None:
-            return {"output": {"reason": error}, "is_error": True, "error": "SCREENING_STOP_FAILED"}
-        return self._compact_screening_payload(value)
-
-    async def tool_screening_seek(self, *, date: str = "", index: int = 0) -> dict:
-        target = max(1, int(index or 1))
-        value, error = self._value_of(
-            await self.entry_screening_control(
-                date=date,
-                action="seek",
-                to=target,
-                who="catgirl",
-            )
-        )
-        if value is None:
-            return {"output": {"reason": error}, "is_error": True, "error": "SCREENING_SEEK_FAILED"}
-        return self._compact_screening_payload(value)
-
-    async def tool_screening_resume(self, *, date: str = "") -> dict:
-        value, error = self._value_of(
-            await self.entry_screening_control(
-                date=date,
-                action="resume",
-                driver="",
-                who="catgirl",
-            )
-        )
-        if value is None:
-            return {"output": {"reason": error}, "is_error": True, "error": "SCREENING_RESUME_FAILED"}
-        return self._compact_screening_payload(value)
-
-    async def tool_screening_comment(
-        self, *, date: str = "", text: str = "", index: int = 0
-    ) -> dict:
-        value, error = self._value_of(
-            await self.entry_screening_comment(
-                date=date, text=text, index=max(0, int(index or 0)), who="catgirl"
-            )
-        )
-        if value is None:
-            return {"output": {"reason": error}, "is_error": True, "error": "SCREENING_COMMENT_FAILED"}
-        return self._compact_screening_payload(value)
-
     # ── Hosted UI ───────────────────────────────────────────────────
 
     @ui.context(id="dashboard", title="对话编年史")
@@ -2644,26 +2528,6 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
         if isinstance(result, Ok):
             return result.value, ""
         return None, str(getattr(result, "error", "") or "未知错误")
-
-    @staticmethod
-    def _compact_screening_payload(value: Any, *, item_limit: int = 8) -> Any:
-        """给猫娘工具用的精简放映结果：不把整窗画面、全部场景和全部手记塞进上下文。"""
-
-        if not isinstance(value, Mapping):
-            return value
-        keys = ("date", "total", "progress", "invited", "ignored", "changed")
-        compact = {key: value.get(key) for key in keys if key in value}
-        session = value.get("session")
-        if isinstance(session, Mapping):
-            item = dict(session)
-            marks = item.get("marks")
-            if isinstance(marks, list):
-                item["marks"] = marks[-item_limit:]
-            compact["session"] = item
-        items = value.get("items")
-        if isinstance(items, list):
-            compact["items"] = items[-max(1, int(item_limit)):]
-        return compact
 
     def _turns_for(self, day: str) -> list[Turn]:
         """某天的轮次：补齐角色 + 与章节同一口径（滤系统消息）。
