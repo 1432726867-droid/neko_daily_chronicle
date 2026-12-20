@@ -31,7 +31,7 @@ import re
 import shutil
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -48,7 +48,6 @@ from plugin.sdk.plugin import (
     message,
     neko_plugin,
     timer_interval,
-    ui,
 )
 
 from .chronicle import capsule as capsule_mod
@@ -58,11 +57,17 @@ from .chronicle import config as config_mod
 from .chronicle import diary as diary_mod
 from .chronicle import harvest, host_store
 from .chronicle import llm as llm_mod
+from .chronicle import material as material_mod
 from .chronicle import memo as memo_mod
+from .chronicle import memories as memories_mod
 from .chronicle import reader as reader_mod
 from .chronicle import screening as screening_mod
+from .chronicle import tasks as tasks_mod
+from .chronicle import voice as voice_mod
 from .chronicle.memory import MemoryStore
 from .chronicle.models import (
+    ROLE_ASSISTANT,
+    ROLE_SPIRIT,
     ROLE_UNKNOWN,
     ROLE_USER,
     Turn,
@@ -73,6 +78,129 @@ from .chronicle.models import (
 from .chronicle.store import ChronicleStore
 
 PLUGIN_ID = "neko_daily_chronicle"
+
+#: 常驻 LLM 工具 ``chronicle`` 的参数表（改配置里的精灵名/档位时重新注册会复用）。
+#: 参数语义写在 schema 里（工具自己的契约），描述正文只负责人设，不塞小抄和约束句。
+CHRONICLE_TOOL_PARAMS: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "action": {
+            "type": "string",
+            "enum": [
+                "look",
+                "read_diary",
+                "write_diary",
+                "write_capsule",
+                "read_capsule",
+                "get_turn",
+                "memory_card",
+                "send_image",
+            ],
+            "description": (
+                "look 按关键词查往事；get_turn 取某天第 index 条原文；"
+                "read_diary / write_diary 读 / 写每日日记；"
+                "read_capsule / write_capsule 读 / 封时间胶囊；"
+                "memory_card 翻记忆卡；send_image 把某天第 index 张照片发到聊天里。"
+            ),
+        },
+        "date": {"type": "string", "description": "日期（YYYY-MM-DD，省略=今天）"},
+        "index": {
+            "type": "integer",
+            "description": "序号（从 1 开始）：get_turn / send_image 是当天第几条 / 第几张；memory_card 是记忆卡序号",
+        },
+        "text": {"type": "string", "description": "关键词、日记 / 胶囊正文或记忆卡名称"},
+    },
+    "required": ["action"],
+}
+
+
+def chronicle_tool_description(
+    name: str = "叙白", tier: int = 2, master_name: str = "主人"
+) -> str:
+    """猫娘看到的 ``chronicle`` 工具描述；三档与分工档位合并（配置 ``spirit_tier``）。
+
+    - 1 档 · 叙白模式（最省）：只讲叙白是谁，工具只留写日记 / 封胶囊；
+    - 2 档 · 混合（默认）：精简人设（保留原意、不带小抄和约束句）+ 一句工具能力；
+    - 3 档 · 猫娘模式：不出现叙白人设，描述只讲这套工具能做什么（中性功能说明）。
+    称呼一律跟随配置：``name`` = 精灵名，``master_name`` = 用户称呼（不写死「主人」）。
+    """
+
+    clean = " ".join(str(name or "").split()) or "叙白"
+    master = " ".join(str(master_name or "").split()) or "主人"
+    try:
+        level = int(tier)
+    except (TypeError, ValueError):
+        level = 2
+    if level <= 1:
+        return (
+            f"{clean}是{master}送你的、住在你身边的小精灵，叫它名字或报日期+条数时会自己开口。"
+            "这个工具里只留 write_diary（写日记）和 write_capsule（封胶囊）给你用。"
+        )
+    if level == 2:
+        persona = (
+            f"{clean}是{master}送你的小精灵，平时蜷在你头顶睡觉，叫醒就调皮捣蛋；"
+            "嘴上不服、爱讲让人脸红心跳的话，被你抱进怀里捂住嘴或揍飞也不记仇，心里最向着你。"
+        )
+        ability = (
+            f"叫“{clean}”或报日期+条数时它会自己开口。它替你存着往事、照片、每日日记、记忆卡和时间胶囊，"
+            "需要时也能调用本工具的各个 action（参数见字段说明）。"
+        )
+        return "\n".join((persona, ability))
+    return (
+        f"这套工具存着你跟{master}的往事、照片、每日日记、记忆卡和时间胶囊，"
+        "需要翻看或记录时调用，一次一个 action："
+        "look 按关键词查往事；get_turn 取某天第 index 条原文；"
+        "read_diary / write_diary 读 / 写每日日记；"
+        "read_capsule / write_capsule 读 / 封时间胶囊；"
+        "memory_card 按名称或序号翻记忆卡；send_image 把某天第 index 张照片发到聊天里。"
+        "date 省略按今天，index 从 1 开始，text 放关键词、正文或卡片名。"
+    )
+
+#: 低功耗三档：最近 5 分钟有对话算醒着，5~30 分钟打盹，超过 30 分钟（或猫娘变猫）睡觉。
+POWER_DOZE_SECONDS = 300.0
+POWER_SLEEP_SECONDS = 1800.0
+#: 三档各自的轮询间隔：醒着 1 秒、打盹 3 秒、睡觉 5 秒（叫名字也要在 5 秒内被听见）。
+POWER_POLL_AWAKE = 1.0
+POWER_POLL_DOZE = 3.0
+POWER_POLL_SLEEP = 5.0
+
+#: 桌面悬浮窗宿主优先用哪个 Python（空 = 让 neko_window_host 自己找）。
+#: 本项目长期实测可用的是 bandd 那个 3.12 venv，装上完整 Tk。
+_WINDOW_PYTHON_HINT = r"D:\N.E.K.O\bandd\.venv\Scripts"
+
+
+def _load_window_host(plugin_dir: Path):
+    """拿到 ``neko_window_host`` 包，并返回 ``(WindowHost, 包所在根目录)``。
+
+    查找顺序：
+
+    1. ``<插件目录>/vendor/neko_window_host`` —— 打包发布时用的自带副本，
+       这样 zip 出去就是自包含的，装上就能开窗；
+    2. ``<.neko-plugin-installations>/shared/neko_window_host`` —— 开发期
+       唯一的源码真身，改一处两个插件立刻生效。
+
+    vendor 副本用 ``tools/sync_window_host.py`` 从 shared 同步，别手改。
+    """
+
+    import sys
+
+    bases = [
+        plugin_dir / "vendor",
+        plugin_dir.parent.parent / "shared",
+    ]
+    for base in bases:
+        if not (base / "neko_window_host" / "__init__.py").is_file():
+            continue
+        text = str(base)
+        if text not in sys.path:
+            sys.path.insert(0, text)
+        from neko_window_host import WindowHost  # noqa: WPS433 - 只在开窗时导入
+
+        return WindowHost, base / "neko_window_host"
+    raise RuntimeError(
+        "找不到 neko_window_host：插件 vendor 目录里没有副本，"
+        "shared 目录也不在（可用 tools/sync_window_host.py 同步一份）"
+    )
 
 #: 当前调用来自哪里：``{"source": "llm"}`` 表示正处在 ``chronicle`` 工具内部。
 _AUDIT_CTX: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
@@ -106,6 +234,171 @@ async def _await_maybe(value):
         return await value
     return value
 
+
+#: 审计里永远不落盘的参数名（正文可能很长或私密）。
+_AUDIT_DROP_KEYS = ("text", "content", "body", "password", "secret", "token", "api_key")
+_AUDIT_STR_LIMIT = 120
+_AUDIT_LIST_LIMIT = 5
+
+
+def _audit_scalar(value: Any) -> Any:
+    """把单个参数值压成短文本/基础类型。"""
+
+    if isinstance(value, str):
+        text = " ".join(value.split())
+        return text if len(text) <= _AUDIT_STR_LIMIT else text[:_AUDIT_STR_LIMIT] + "…"
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    return _audit_scalar(str(value))
+
+
+def _audit_value(value: Any, depth: int = 0) -> Any:
+    """递归压缩参数值：dict 最多留 12 个键，list 最多留前 5 项。"""
+
+    if isinstance(value, Mapping):
+        if depth >= 1:
+            return {f"_{len(value)}项": True}
+        out: dict[str, Any] = {}
+        for key, item in list(value.items())[:12]:
+            name = str(key)
+            if any(word in name.lower() for word in _AUDIT_DROP_KEYS):
+                continue
+            if item in (None, ""):
+                continue
+            out[name] = _audit_value(item, depth + 1)
+        return out
+    if isinstance(value, (list, tuple)):
+        if depth >= 1:
+            return [f"…共 {len(value)} 项"]
+        items = [_audit_value(item, depth + 1) for item in list(value)[:_AUDIT_LIST_LIMIT]]
+        if len(value) > _AUDIT_LIST_LIMIT:
+            items.append(f"…共 {len(value)} 项")
+        return items
+    return _audit_scalar(value)
+
+
+def _audit_args(args: Mapping[str, Any] | None) -> dict:
+    """整理一次调用的参数：去掉正文类参数，记忆卡只留标题等元信息。"""
+
+    out: dict[str, Any] = {}
+    for key, value in (args or {}).items():
+        name = str(key)
+        lower = name.lower()
+        if lower in ("text", "content", "body"):
+            continue
+        if any(word in lower for word in ("password", "secret", "token", "api_key")):
+            continue
+        if lower == "card" and isinstance(value, Mapping):
+            out["card"] = {
+                item_key: _audit_scalar(value.get(item_key))
+                for item_key in ("id", "title", "date", "status")
+                if value.get(item_key) not in (None, "")
+            }
+            out["card"]["archived"] = bool(value.get("archived"))
+            out["card"]["pinned"] = bool(value.get("pinned"))
+            continue
+        if value in (None, ""):
+            continue
+        out[name] = _audit_value(value)
+    return out
+
+
+def _audit_result(result: Any) -> dict:
+    """把一次调用的返回压成摘要：关键状态 + 返回键 + 条数 + 口播预览（不落长正文）。"""
+
+    if result is None:
+        return {}
+    kind = type(result).__name__
+    if kind == "Err":
+        return {"is_error": True}
+    value = getattr(result, "value", None) if kind == "Ok" else result
+    if not isinstance(value, Mapping):
+        return {"type": type(value).__name__}
+    summary: dict[str, Any] = {}
+    for key in (
+        "ok", "found", "saved", "seq", "title", "count", "total", "date", "index", "day",
+        "status", "reason", "error", "is_error", "action", "opened",
+    ):
+        item = value.get(key)
+        if key in value and item not in (None, "") and isinstance(item, (bool, int, float, str)):
+            summary[key] = _audit_scalar(item)
+    for list_key in ("items", "results", "cards", "matches", "entries", "days", "models"):
+        if isinstance(value.get(list_key), (list, tuple)):
+            summary[f"{list_key}_n"] = len(value[list_key])
+    keys = [str(key) for key in list(value.keys())]
+    if keys:
+        summary["keys"] = keys[:12]
+    spoken = value.get("spoken")
+    if isinstance(spoken, str) and spoken.strip():
+        summary["spoken"] = _audit_scalar(spoken)
+    return summary
+
+
+def _audit_owner_plugin(owner):
+    """从路由实例或插件实例上找到真正的插件对象。"""
+
+    if owner is None:
+        return None
+    plugin = getattr(owner, "main_plugin", None)
+    if plugin is not None:
+        return plugin
+    return owner if hasattr(owner, "_record_tool_call") else None
+
+
+def _wrap_entry_fn(entry_id: str, fn):
+    """在入口函数外面套一层审计（在装饰器注册之前包，宿主拿到的就是带记录的）。"""
+
+    @functools.wraps(fn)
+    async def _audited(*args, **kwargs):
+        ctx = _AUDIT_CTX.get()
+        plugin = _audit_owner_plugin(args[0] if args else None)
+        if plugin is None or ctx is not None or entry_id in _AUDIT_SKIP_ENTRIES:
+            return await _await_maybe(fn(*args, **kwargs))
+        started = time.perf_counter()
+        brief = dict(kwargs)
+        try:
+            result = await _await_maybe(fn(*args, **kwargs))
+        except Exception as exc:  # noqa: BLE001 - 记录后照常抛给宿主
+            plugin._record_tool_call(
+                entry=entry_id,
+                source="entry",
+                ok=False,
+                started=started,
+                args=brief,
+                error=str(exc),
+            )
+            raise
+        failed = type(result).__name__ == "Err"
+        plugin._record_tool_call(
+            entry=entry_id,
+            source="entry",
+            ok=not failed,
+            started=started,
+            args=brief,
+            error=str(getattr(result, "error", "")) if failed else "",
+            result=result,
+        )
+        return result
+
+    return _audited
+
+
+def _install_entry_audit(original_decorator):
+    """把 ``plugin_entry`` 换成带审计的版本。"""
+
+    def _audited_plugin_entry(*args, **kwargs):
+        entry_id = str(kwargs.get("id") or (args[0] if args else "") or "")
+        decorate = original_decorator(*args, **kwargs)
+        if not entry_id:
+            return decorate
+
+        def _decorate(fn):
+            return decorate(_wrap_entry_fn(entry_id, fn))
+
+        return _decorate
+
+    return _audited_plugin_entry
+
 #: 定时器间隔在装饰器求值时固定，因此直接写字面量（官方 check --release 也要求
 #: seconds 是字面数值）：60 秒补录 / 600 秒收尾 / 1800 秒备忘录 / 3600 秒时间胶囊。
 
@@ -113,21 +406,20 @@ async def _await_maybe(value):
 #: 补录是 60 秒一轮，命令等不了那么久，所以单独走一个只读几条记录的短轮询。
 CATALOG_WATCH_SECONDS = 5.0
 
-#: finalize_tick 的"每天定点结算"调度参数（本地时间）。
-#: 每天 FINALIZE_HOUR 点开始第一次尝试；失败后每隔 FINALIZE_RETRY_SECONDS 重试一次，
-#: 当天最多 FINALIZE_MAX_ATTEMPTS 次（含首次），3 次都失败今天不再尝试，次日再来。
-FINALIZE_HOUR = 18
+#: finalize_tick 的补写调度参数（本地时间）。
+#: 只要存在「已结束但没日记」的日期就尝试；失败后每隔 FINALIZE_RETRY_SECONDS 重试，
+#: 当天最多 FINALIZE_MAX_ATTEMPTS 次（含首次），3 次都失败今天不再尝试，次日继续补。
 FINALIZE_RETRY_SECONDS = 600
 FINALIZE_MAX_ATTEMPTS = 3
 
-#: 面板里单段正文最多回传多少字符（避免一次 UI 上下文过大）。
-PANEL_TEXT_LIMIT = 16000
-
-#: 面板列表最多列多少天（0 = 全部，避免旧日期从列表里消失）。
-PANEL_DAY_LIMIT = 0
+#: 历史积压补录：每 BACKFILL_INTERVAL_SECONDS 整理一天，每天最多 BACKFILL_MAX_PER_DAY 天。
+BACKFILL_INTERVAL_SECONDS = 1800
+BACKFILL_MAX_PER_DAY = 10
+BACKFILL_MAX_TRIES = 3
+BACKFILL_TICK_SECONDS = 300
 
 #: 解析后的轮次按天缓存的条数上限（超过就丢最久未用的那天，避免长年运行内存增长）。
-TURNS_CACHE_DAYS = 16
+TURNS_CACHE_DAYS = 8
 
 #: 从日记开头抓心情：本地摘要写"心情推测：X"，模型日记写"> 😊 X ｜ 关键词：…"。
 _MOOD_RE = re.compile(r"心情推测：(\S+)|> (\S+) (\S+) ｜")
@@ -147,6 +439,19 @@ REFERENCE_UNITS = ("条", "句", "行")
 #: 序号：第13条 / 第十三句 / 最后一条 / 倒数第二条。
 _TURN_INDEX_RE = re.compile(r"(?:倒数)?第\s*([0-9零〇一二三四五六七八九十百]+)\s*[条句行]")
 _TURN_LAST_RE = re.compile(r"(?:倒数第\s*([0-9零〇一二三四五六七八九十百]+)\s*[条句行])|(最后\s*(?:一)?[条句行])")
+#: 点名调用里可省略「第」：提到精灵名 + 条数（可带日期）即为调用，如「叙白12月14号115条」。
+_TURN_BARE_INDEX_RE = re.compile(
+    r"(?<![0-9零〇一二三四五六七八九十百])([0-9零〇一二三四五六七八九十百]+)\s*[条句行]"
+)
+#: 日期没写全时的补全规则：只写「14号」→ 本月；只写「12月」→ 今年；都没写 → 当日。
+_DAY_ONLY_RE = re.compile(r"^([0-9零〇一二三四五六七八九十百]{1,3})\s*[号日]$")
+#: 句子里"看起来写了日期"的线索（有月/号/日）：日期解析失败时用它判断
+#: 这句是引用说错了日期，还是根本没写日期（没写才允许落到当日）。
+_DAY_HINT_RE = re.compile(r"\d{1,2}\s*[月号日]")
+_MONTH_ONLY_RE = re.compile(r"^(?:今年\s*)?([0-9零〇一二三四五六七八九十百]{1,3})\s*月$")
+_TODAY_WORDS = ("今年", "本年", "本月", "这个月", "当月", "当日", "今天", "今日")
+#: 「你想起 + 日期（+第N条）」：猫娘自己想起来的口吻，不带叙白前缀。
+_REMEMBER_CUE_RE = re.compile(r"你(?:还|又)?(?:想|记)起")
 
 #: 模糊回忆：主人只提一个关键词（「我说过油菜花吗」「还记得油菜花吗」）。
 _MEMORY_CUE_RE = re.compile(
@@ -196,7 +501,10 @@ IMAGE_LIST_LIMIT = 1000
 #: 图片记忆最多允许的字数。
 IMAGE_MEMORY_MAX_CHARS = 2000
 #: 推送给猫娘时，单张图直接走 base64 的上限；超过就改发缩略图，避免消息过大。
-PUSH_IMAGE_MAX_BYTES = 6 * 1024 * 1024
+#: 宿主的 push_message 对 inline 图片有硬上限（2026-12-19 实测 524061B payload，
+#: base64 约 1.33 倍 → 原图最多 ~390KB）；以前写 6MB 时 3~4MB 的 PNG 会被宿主
+#: 以 payload_too_large 拒收。这里留余量按 260KB 算，超过就走缩略图/压缩。
+PUSH_IMAGE_MAX_BYTES = 260 * 1024
 #: 相册预览用的缩略图：放在 ``images/<日期>/thumbs/``，长边不超过 480px。
 THUMB_DIR_NAME = "thumbs"
 THUMB_MAX_SIDE = 480
@@ -319,6 +627,46 @@ def _normalize_day_text(text: str) -> str:
     if raw in _CN_RELATIVE_DAYS:
         delta = _CN_RELATIVE_DAYS[raw]
         return time.strftime("%Y-%m-%d", time.localtime(time.time() - delta * 86400))
+    if raw in _TODAY_WORDS:
+        # 只写「今年/本月/当日」：年缺省=今年、月缺省=本月、日缺省=当日，最终都落到今天。
+        return time.strftime("%Y-%m-%d", time.localtime())
+
+    # 日期没写全时按 今年 → 本月 → 当日 的顺序补全。
+    now = time.localtime()
+    day_only = _DAY_ONLY_RE.match(raw)
+    if day_only is not None:
+        day = _chinese_to_int(day_only.group(1))
+        if day is not None:
+            try:
+                return _compose_date(now.tm_year, now.tm_mon, day)  # 缺月 → 本月
+            except (ValueError, OverflowError, OSError):
+                pass
+    month_only = _MONTH_ONLY_RE.match(raw)
+    if month_only is not None:
+        month = _chinese_to_int(month_only.group(1))
+        if month is not None:
+            try:
+                return _compose_date(now.tm_year, month, now.tm_mday)  # 缺年→今年，缺日→当日
+            except (ValueError, OverflowError, OSError):
+                pass
+    year_month = re.fullmatch(
+        r"(\d{4}|[0-9零〇一二三四五六七八九十]{4})\s*年\s*([0-9零〇一二三四五六七八九十百]{1,3})\s*月",
+        raw,
+    )
+    if year_month is not None:
+        year = _chinese_to_int(year_month.group(1))
+        month = _chinese_to_int(year_month.group(2))
+        if year is not None and month is not None:
+            try:
+                return _compose_date(year, month, now.tm_mday)  # 缺日→当日
+            except (ValueError, OverflowError, OSError):
+                pass
+    year_only = re.fullmatch(r"(\d{4})\s*年", raw)
+    if year_only is not None:
+        try:
+            return _compose_date(int(year_only.group(1)), now.tm_mon, now.tm_mday)  # 缺月→本月、缺日→当日
+        except (ValueError, OverflowError, OSError):
+            pass
 
     # 按 年/月/日/号/-/. 切段，每一段用 _chinese_to_int 转阿拉伯。
     parts = re.split(r"[年月日号/\-\.]", raw)
@@ -353,8 +701,9 @@ def parse_love_diary_request(text: str) -> str | None:
     raw = str(text or "").strip()
     if not raw.startswith(LOVE_DIARY_TRIGGER):
         return None
-    rest = raw[len(LOVE_DIARY_TRIGGER):].strip()
-    rest = rest.strip(":：,，.。!！~～ \t的看看念念给我")
+    rest = raw[len(LOVE_DIARY_TRIGGER):].strip(":：,，.。!！~～ \t")
+    # 剥掉口语化的尾巴/开头（「的」「看看」「念念」「给我」），只留下日期本身
+    rest = re.sub(r"^(?:的|看看|念念|给我)+|(?:的|看看|念念|给我)+$", "", rest).strip()
     if not rest:
         return ""
     return _normalize_day_text(rest) or None
@@ -391,7 +740,13 @@ def _reference_day(text: str, end: int) -> str:
     for pattern in (
         re.compile(r"\d{4}\s*[-/年]\s*\d{1,2}\s*[-/月]\s*\d{1,2}\s*[日号]?"),
         re.compile(r"\d{1,2}\s*月\s*\d{1,2}\s*[号日]"),
+        # 「10月30」这种省掉「号/日」的写法（「叙白10月30 第156条」），
+        # 少了这一条会退回当日，取到今天的同号条目，内容完全不对。
+        re.compile(r"\d{1,2}\s*月\s*\d{1,2}(?![0-9零〇一二三四五六七八九十百])"),
         re.compile(r"(?:今天|今日|昨天|昨日|前天|前日)"),
+        # 只写「14号/14日」→ 本月；只写「12月」→ 今年（日缺省取当日）
+        re.compile(r"(?<![0-9零〇一二三四五六七八九十百])[0-9零〇一二三四五六七八九十百]{1,3}\s*[号日]"),
+        re.compile(r"(?<![0-9零〇一二三四五六七八九十百])[0-9零〇一二三四五六七八九十百]{1,3}\s*月(?!\s*[0-9零〇一二三四五六七八九十百])"),
     ):
         for match in pattern.finditer(head):
             candidates.append((match.end(), match.group(0)))
@@ -400,12 +755,16 @@ def _reference_day(text: str, end: int) -> str:
     return _normalize_day_text(max(candidates, key=lambda item: item[0])[1])
 
 
-def parse_turn_reference(text: str) -> tuple[str, str] | None:
+def parse_turn_reference(text: str, spirit_name: str = "") -> tuple[str, str] | None:
     """解析「我曾经在10月6号第13条和你说过」这类引用。
 
     返回 ``(日期, 序号说法)``：日期没写时为空串（表示今天），序号说法交给
     ``_parse_turn_index`` 再解析（"最后一条"要知道当天总条数才能算）。
     不是引用时返回 ``None``——没日期、又没"说过/念/记得"这类词，就不算引用。
+
+    点名调用：句中提到 ``spirit_name``（默认「叙白」，可改）且带条数
+    （日期可省，省了按当日）时，即使没写「第」也算调用——
+    如「叙白12月14号115条」→ ``(今年-12-14, "第115条")``。
     """
 
     raw = str(text or "").strip()
@@ -418,10 +777,120 @@ def parse_turn_reference(text: str) -> tuple[str, str] | None:
     elif last_match is not None:
         spec, begin = last_match.group(0), last_match.start()
     else:
+        # 点名调用：「<精灵名> + 日期 + 条数」，如「叙白12月14号115条」
+        if spirit_name and spirit_name in raw:
+            bare = _TURN_BARE_INDEX_RE.search(raw)
+            if bare is not None:
+                spec = f"第{bare.group(1)}条"
+                day = _reference_day(raw, bare.start())
+                if not day and _DAY_HINT_RE.search(raw):
+                    return None
+                return day, spec
         return None
     day = _reference_day(raw, begin)
-    if not day and not any(word in raw for word in REFERENCE_HINTS):
+    if not day:
+        if not any(word in raw for word in REFERENCE_HINTS):
+            return None
+        # 写了日期却认不出来（如「10月32号」）：宁可不接，也别退回今天取错条目
+        if _DAY_HINT_RE.search(raw):
+            return None
+    return day, spec
+
+
+def parse_remember_request(text: str) -> tuple[str, str] | None:
+    """解析「你想起10月10日的事」「你还记得10月10日第13条吗」。
+
+    返回 ``(日期, 序号说法)``；序号可以没有（空串表示只想起那一天）。
+    没有「你想起/你记起」或没有可识别的日期时返回 ``None``。
+    """
+
+    raw = str(text or "").strip()
+    if not raw or _REMEMBER_CUE_RE.search(raw) is None:
         return None
+    index_match = _TURN_INDEX_RE.search(raw)
+    last_match = _TURN_LAST_RE.search(raw)
+    if index_match is not None and (last_match is None or index_match.start() <= last_match.start()):
+        spec, begin = index_match.group(0), index_match.start()
+    elif last_match is not None:
+        spec, begin = last_match.group(0), last_match.start()
+    else:
+        spec, begin = "", len(raw)
+    day = _reference_day(raw, begin)
+    if not day:
+        # 「你想起的事，10月10日」这种日期在序号后面的说法也认
+        day = _reference_day(raw, len(raw))
+    if not day:
+        return None
+    return day, spec
+
+
+#: 照片口令：要同时出现「照片/图片/相片」和「拿出来/发给我」这类动作词
+#: （或点名「<精灵名> + 第N张」），如「叙白把12月18号 第一张照片拿出来」。
+PHOTO_NOUNS = ("照片", "图片", "相片", "相册")
+PHOTO_ACTION_WORDS = (
+    "拿出来", "拿出", "拿来", "拿给我", "发给我", "发出来", "发一下", "发我",
+    "给我看", "给我发", "调出来", "翻出来", "取出来", "亮出来", "看看",
+)
+#: 「第一张 / 倒数第二张」（量词 张/幅）。
+_PHOTO_INDEX_RE = re.compile(r"(?:倒数)?第\s*([0-9零〇一二三四五六七八九十百]+)\s*[张幅]")
+#: 「最后一张」。
+_PHOTO_LAST_RE = re.compile(r"最后\s*(?:一)?\s*[张幅]")
+
+
+def _parse_photo_index(raw: Any, total: int = 0) -> int:
+    """把「第一张 / 第3张 / 最后一张 / 倒数第二张」解析成当天第几张（1 起）。
+
+    没写序号默认第 1 张；「最后一张/倒数第N张」需要 ``total``，拿不到或越界返回 0。
+    """
+
+    text = str(raw or "").strip()
+    if not text:
+        return 1
+    if "倒数" in text:
+        if total <= 0:
+            return 0
+        match = _PHOTO_INDEX_RE.search(text)
+        behind = _chinese_to_int(match.group(1)) if match else 1
+        return max(1, total - (behind or 1) + 1)
+    if "最后" in text:
+        return total
+    match = _PHOTO_INDEX_RE.search(text)
+    if match is not None:
+        return _chinese_to_int(match.group(1)) or 0
+    return 0
+
+
+def parse_photo_request(text: str, spirit_name: str = "") -> tuple[str, str] | None:
+    """解析「<精灵名>把12月18号 第一张照片拿出来」这类拿照片的口令。
+
+    返回 ``(日期, 序号说法)``：日期没写为空串（按当天），序号没写为空串（默认第 1 张）。
+    不是拿照片的口令时返回 ``None``。序号口径与 ``_image_items`` 的列表顺序一致
+    （同一天按上传时间倒序，也就是浏览页第一排从左到右）。
+    """
+
+    raw = str(text or "").strip()
+    if not raw or not any(word in raw for word in PHOTO_NOUNS):
+        return None
+    if harvest.looks_like_host_prompt(raw):
+        # 宿主把插件推的消息包成「======[系统通知] …」喂回来，回声里也带「第N张照片拿出来了」，
+        # 不能再当成主人的口令处理。
+        return None
+    index_match = _PHOTO_INDEX_RE.search(raw)
+    last_match = _PHOTO_LAST_RE.search(raw)
+    if index_match is not None and (last_match is None or index_match.start() <= last_match.start()):
+        spec, begin = index_match.group(0), index_match.start()
+    elif last_match is not None:
+        spec, begin = last_match.group(0), last_match.start()
+    else:
+        spec, begin = "", len(raw)
+    has_action = any(word in raw for word in PHOTO_ACTION_WORDS)
+    named = bool(spirit_name) and spirit_name in raw
+    if not has_action and not (named and spec):
+        return None
+    day = _reference_day(raw, begin if spec else len(raw))
+    if not day and spec:
+        # 日期也可能写在序号后面（「第一张照片，12月18号的」）
+        day = _reference_day(raw, len(raw))
     return day, spec
 
 
@@ -469,12 +938,47 @@ def diary_paragraphs(text: str) -> list[str]:
     return out
 
 
-def memo_paragraphs(text: str) -> list[str]:
-    """把备忘录切段：去前缀、去前置时间戳、丢掉完全重复的段。"""
+def diary_body(text: str) -> str:
+    """每日日记 → 只留**正文**（叙事段落）。
 
+    递给猫娘时只给正文：去掉标题行、``>`` 引用块（心情 / 关键词 / “由某某模型生成”声明）、
+    分隔线、``### 当天数据`` 统计等生成细节；本地统计摘要（没有叙事段）返回空串。
+    """
+
+    raw = str(text or "").replace("\r\n", "\n").strip()
+    if not raw:
+        return ""
+    for marker in ("### 当天数据", "###当天数据"):
+        idx = raw.find(marker)
+        if idx >= 0:
+            raw = raw[:idx]
+    blocks: list[str] = []
+    for block in re.split(r"\n\s*\n", raw):
+        kept: list[str] = []
+        for line in block.splitlines():
+            seg = line.strip()
+            if not seg:
+                continue
+            if seg[0] in "#>|-!":
+                continue
+            kept.append(seg)
+        para = " ".join(kept).strip()
+        if len(para) >= 4:
+            blocks.append(para)
+    return "\n\n".join(blocks)
+
+
+def memo_paragraphs(text: str) -> list[str]:
+    """把备忘录切段：只取「当天记录」（跳过前情提要与分区标题），去前缀、去时间戳、丢重复段。"""
+
+    raw = str(text or "")
+    _, records = memo_mod.split_sections(raw)
+    source = records if memo_mod.has_sections(raw) else raw
     seen: set[str] = set()
     out: list[str] = []
-    for line in (text or "").splitlines():
+    for line in source.splitlines():
+        if line.strip() in (memo_mod.PREFACE_HEAD, memo_mod.RECORDS_HEAD):
+            continue
         seg = MEMO_LINE_PREFIX.sub("", line.strip()).strip()
         for _ in range(3):  # 「2026年10月24日周六23:17-23:46，」这种叠了两层
             trimmed = MEMO_LEAD_TIME.sub("", seg).strip()
@@ -509,15 +1013,26 @@ def clip_sentence(text: str, limit: int = HAPPENED_MAX_CHARS) -> str:
     return head.rstrip("，、,;；") + "……"
 
 
+# 入口审计必须在路由模块导入（装饰器执行）之前装好：宿主注册的是「装饰那一刻」
+# 记下的函数对象，事后再改类属性是盖不到的。
+try:
+    import plugin.sdk.plugin as _sdk_plugin
+
+    _sdk_plugin.plugin_entry = _install_entry_audit(_sdk_plugin.plugin_entry)
+except Exception as exc:  # noqa: BLE001 - 装不上就退回旧行为，不影响插件运行
+    print(f"[chronicle] 入口审计未安装：{exc}", file=__import__("sys").stderr)
+
 # 路由模块要用上面这些常量和文本解析函数，因此放在类定义前、常量都就绪之后导入，
 # 避免包初始化时的循环导入（用 importlib 是为了不触发发布检查的 E402）。
 _routers = importlib.import_module(".routers", __package__)
 AuditRouter = _routers.AuditRouter
 CapsuleRouter = _routers.CapsuleRouter
+CatalogRouter = _routers.CatalogRouter
 CatDiaryRouter = _routers.CatDiaryRouter
 ChronicleRouter = _routers.ChronicleRouter
 ConfigRouter = _routers.ConfigRouter
 ImagesRouter = _routers.ImagesRouter
+MemoriesRouter = _routers.MemoriesRouter
 ScreeningRouter = _routers.ScreeningRouter
 SearchRouter = _routers.SearchRouter
 
@@ -532,10 +1047,12 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
         ChronicleRouter,
         CatDiaryRouter,
         ImagesRouter,
+        MemoriesRouter,
         ScreeningRouter,
         SearchRouter,
         CapsuleRouter,
         AuditRouter,
+        CatalogRouter,
     ]
 
     # ── 构造 ────────────────────────────────────────────────────────
@@ -572,7 +1089,6 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
         self.llm_probe_detail: str = ""
         self._ready = False
         self._buffer: list[Turn] = []
-        self._last_live_refresh = 0.0
         self._panel_day = ""
         self._last_warn = 0.0
         self._startup_task: asyncio.Task | None = None
@@ -585,8 +1101,8 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
         self._capsule_notify_lock = threading.Lock()
         # 放映厅当前打开的那一天。为空时聊天处理器立刻返回，不读任何放映文件。
         self._screening_active_day = ""
-        # 拾光：默认不加载 Tk；只有执行 #拾光 且配置开启时才懒加载。
-        self._catalog_window = None
+        # 拾光：宿主进程句柄。窗口画在 neko_window_host 起的独立进程里。
+        self._catalog_host = None
         self._catalog_lock = threading.Lock()
         self._catalog_data_lock = threading.RLock()
         # 拾光开窗失败的聊天提示做节流，避免主人连点命令时刷屏。
@@ -595,12 +1111,59 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
         self._catalog_last_command = ""
         # 补录路径的时间水位：只把比它新的轮次当作"刚发生"。
         self._harvest_seen_ts = time.time()
+        # route_tick(1s) / harvest_tick(60s) / 启动补录可能同时进来：
+        # 同一时刻只让一个补录+路由在跑，避免同一轮消息被路由两次。
+        self._harvest_busy_lock = threading.Lock()
+        # 备忘录「按对话生成」同一时刻只跑一份（memo_tick 与日包收尾可能撞上）。
+        self._memo_gen_lock = threading.Lock()
         # 宿主对话存储的上一轮文件签名：没变就不重复打开 SQLite 解析。
         self._host_store_signature: tuple[str, tuple[int, ...]] | None = None
-        # 当天章节上次写盘时的轮次条数：没新增就不重复排版、重复落盘。
-        self._chapter_revisions: dict[str, int] = {}
         # 叙白当天是否已经提醒过写日记：每进程每天只提醒一次。
         self._diary_nudge_day = ""
+        # 叙白同一个回合最多「出声」一次；每条主人消息进来时复位。
+        self._xubai_spoke_turn = False
+        # 健康类耳语（模型不可用、拾光打不开等）：同一进程同一件事只说一次。
+        self._xubai_health_said: set[str] = set()
+        # 「找找…」没被她自己接住时的兜底提示做节流，避免连发。
+        self._xubai_hint_at = 0.0
+        # 「要记进日记」的口头意图：十分钟内只催一次。
+        self._diary_intent_at = 0.0
+        # 约定/誓言这类「值得记」的时刻：半小时内只提一次。
+        self._diary_moment_at = 0.0
+        # 已做过 L0 路由的轮次指纹（内存 set + 顺序队列，上限 500）：
+        # @message 与总线轮询双通道 / 重复轮询时只路由一次。
+        self._routed_turns: set[str] = set()
+        self._routed_order: deque[str] = deque()
+        # 最近 L0 直出过的记录（``kind:id`` → 时间戳）：L1 工具再次取同一条时提示不重复占 token。
+        self._l0_delivered: OrderedDict[str, float] = OrderedDict()
+        # 同一轮最多一句害羞埋怨；每条用户消息进来时复位。
+        self._shy_said_turn = False
+        # route_tick 的空转退避：下次允许轮询的时间与连续无新消息次数。
+        self._route_next_at = 0.0
+        self._route_idle = 0
+        # 低功耗状态：最近一次用户说话的时间、猫娘是否变成猫在睡。
+        self._last_user_ts = time.time()
+        self._cat_sleep = False
+        self._power_state_seen = "awake"
+        # 猫娘先一步用 L1 工具拿到的记录（key → 时间戳）：叙白不再重复开口。
+        self._l1_delivered: OrderedDict[str, float] = OrderedDict()
+        # 本轮用户消息序号：每来一条新的用户消息 +1，工具侧同轮重复调用按它判重。
+        self._turn_seq = 0
+        # 本轮工具已经交回给猫娘的内容（(轮次, key) → 时间戳）：同轮第二次再取只回短句。
+        self._llm_turn_delivered: OrderedDict[tuple[int, str], float] = OrderedDict()
+        # 宿主当前会话真正的角色名（从用户消息 meta.lanlan 学到，如「YUI」）：
+        # 配置里的猫娘名只是称呼（如「黄豆粉」），拿它当推送目标会被宿主 reroute。
+        self._host_lanlan = ""
+        # 本轮叙白已经「可见地」回答过的内容（key → {seq, req, spoken, ts}）：
+        # 同一轮里猫娘的工具/入口再来取同一条只回短句/叙白原话，避免同一答案出现两次。
+        # 同时记请求原文，避免中间混进别的 user 轮次把轮次号顶掉后拦不住入口调用。
+        self._spirit_answered: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        # 最近一条用户消息原文（比对宿主后台代理传来的 latest_user_request 用）。
+        self._last_user_text = ""
+        # 猫娘最近用过的开场动作，避免连续撞词，也避开猫娘刚写过的动作。
+        self._recent_openers: deque[str] = deque(maxlen=8)
+        # 当前这轮路由对应的用户消息时间：只认这之后猫娘的发言（她先答了才不重复开口）。
+        self._turn_ts = 0.0
         # 拾光开启期间的命令轮询任务；关闭时为 None。
         self._catalog_watch_task: asyncio.Task | None = None
 
@@ -609,14 +1172,6 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
         self._routers: list[Any] = []
         for router_cls in self.__routers__:
             router = router_cls()
-            # 先给入口套审计再注册，宿主拿到的就是带记录的版本。
-            for name in list(vars(router_cls)):
-                if name.startswith("entry_"):
-                    setattr(
-                        router_cls,
-                        name,
-                        self._wrap_entry_audit(name, getattr(router_cls, name)),
-                    )
             self.include_router(router)
             self._routers.append(router)
             for name in vars(router_cls):
@@ -637,6 +1192,7 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
             self.logger.warning("读取插件配置失败，使用默认值：{}", exc)
 
         self.cfg = config_mod.ChronicleConfig.from_mapping(raw_config)
+        self._sync_tool_description()
         self.logger.info("[chronicle-boot] 配置已解析，开始建数据目录")
         for warning in self.cfg.warnings:
             self.logger.warning("配置项被忽略：{}", warning)
@@ -645,6 +1201,19 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
         self.user_data_root = self._resolve_user_data_root(self.data_root)
         self.store = ChronicleStore(self.data_root, self.cfg)
         self.store.ensure_dirs()
+        migrated = self.store.meta_migration or {}
+        if migrated.get("files"):
+            self.logger.info(
+                "元数据已并入 store.db：备忘录 {} 天、整理标记 {} 天、标题 {} 天、"
+                "猫娘日记 {} 天；{} 个旧文件已备份到 {}",
+                migrated.get("memo"), migrated.get("tidy"), migrated.get("title"),
+                migrated.get("entries"), migrated.get("files"), migrated.get("backup") or "-",
+            )
+        if migrated.get("kept"):
+            self.logger.warning(
+                "有 {} 个旧元数据文件校验未通过，已保留原文件，下次启动再试",
+                migrated.get("kept"),
+            )
         self.memories = MemoryStore(self.store)
         # 工具调用审计：只保留最近 30 天，避免长期运行时无限堆积。
         self._prune_tool_calls()
@@ -666,7 +1235,7 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
         self._sync_catalog_watch()
         self._panel_day = local_day_key()
 
-        # 重活（结算历史天 / 补录总线 / 刷新当天章节，可能真调 LLM，单次最长 60s）
+        # 重活（结算历史天 / 补录总线，可能真调 LLM，单次最长 60s）
         # 放到后台任务里跑——它们不能阻塞宿主的启动握手（只有 10s），
         # 否则整插件会被判定启动超时、打不开。
         if self._startup_task is None or self._startup_task.done():
@@ -684,7 +1253,7 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
         )
 
     async def _startup_heavy(self) -> None:
-        """后台启动初始化：结算历史天、补录总线、刷新当天章节。
+        """后台启动初始化：结算历史天、补录总线、补一次到期胶囊提醒。
 
         与 ``startup()`` 解耦：这里会真调 LLM（写日记），单次最长 ``llm_timeout_seconds``，
         放进后台才不会拖垮宿主的启动握手。任何异常都吞掉并记日志，不影响插件已就绪。
@@ -695,20 +1264,16 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
             # 再开始这边的重活：实测只要同一时刻就开始调模型，宿主收尾会被拖
             # 36 秒（模型请求占住了宿主也要用的线程池），直接触发启动超时。
             await asyncio.sleep(5)
-            finalized: list[str] = []
-            tidy = await self._auto_tidy_memo()
-            if self.cfg.compile_on_startup:
-                finalized = await self._finalize_pending(backfill_days=self.cfg.startup_backfill_days)
+            # 先补录：开机这拍只做轻活，昨天的日包交给 finalize_tick（同一套逻辑，避免重复跑）
             harvested = await self._harvest_from_bus()
             # 开机时补一次到期胶囊提醒（错过 9 点、插件当时没运行的情况）
             await asyncio.to_thread(self._notify_due_capsules)
-            await self._refresh_today_chapter(force=True)
             stats = self.store.stats()
             store_info = harvested.get("host_store") or {}
             self.logger.info(
-                "对话编年史就绪：数据目录 {}，已有 {} 天，本次结算 {} 天，补录 {} 条，昨日备忘录整理 {}；对话存储 {}（{}）",
-                self.data_root, stats.get("days"), len(finalized), harvested.get("added", 0),
-                tidy.get("status") if isinstance(tidy, dict) else "-",
+                "对话编年史就绪：数据目录 {}，已有 {} 天，补录 {} 条；对话存储 {}（{}）",
+                self.data_root, stats.get("days"),
+                harvested.get("added", 0),
                 store_info.get("used") or "-", store_info.get("source") or "-",
             )
         except Exception as exc:  # noqa: BLE001 - 后台失败不影响插件已就绪
@@ -716,19 +1281,33 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
 
     @lifecycle(id="shutdown")
     async def shutdown(self, **_):
-        """停机时把缓冲区落盘，并保存状态。"""
+        """停机时把缓冲区落盘，并保存状态（阻塞 IO 丢线程，限时收工）。"""
 
-        with self._lock:
-            try:
-                if self.store is not None and self._buffer:
-                    self.store.append_turns(list(self._buffer))
-                    self._buffer.clear()
-                if self.store is not None:
-                    state = self.store.load_state()
-                    state["last_shutdown"] = time.time()
-                    self.store.save_state(state)
-            except Exception as exc:  # noqa: BLE001 - 停机流程不抛异常
-                self.logger.warning("停机落盘失败：{}", exc)
+        def flush() -> None:
+            with self._lock:
+                try:
+                    if self.store is not None and self._buffer:
+                        self.store.append_turns(list(self._buffer))
+                        self._buffer.clear()
+                    if self.store is not None:
+                        state = self.store.load_state()
+                        state["last_shutdown"] = time.time()
+                        self.store.save_state(state)
+                except Exception as exc:  # noqa: BLE001 - 停机流程不抛异常
+                    self.logger.warning("停机落盘失败：{}", exc)
+                try:
+                    # 关闭元数据库：让 SQLite 把 WAL 检查点写回 store.db
+                    if self.store is not None:
+                        self.store.meta.close()
+                except Exception:  # noqa: BLE001 - 关闭失败不影响停机
+                    pass
+                self._ready = False
+
+        # 宿主只给 1.5 秒，留一半余量：超时就放弃剩下的清理，别被强杀。
+        try:
+            await asyncio.wait_for(asyncio.to_thread(flush), timeout=1.0)
+        except (asyncio.TimeoutError, Exception) as exc:  # noqa: BLE001 - 停机不能抛
+            self.logger.warning("停机落盘超时或失败：{}", exc)
             self._ready = False
         task = getattr(self, "_catalog_watch_task", None)
         if task is not None and not task.done():
@@ -762,13 +1341,20 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
         self.cfg = config_mod.ChronicleConfig.from_mapping(mapping)
         for warning in self.cfg.warnings:
             self.logger.warning("配置项被忽略：{}", warning)
+        # 精灵名可能改了：猫娘那边看到的 chronicle 工具描述同步更新
+        self._sync_tool_description()
         if self.store is not None:
-            # 目录名可能被改过，重建 store 并确保目录存在
+            # 目录名可能被改过，重建 store 并确保目录存在。
+            # 先把旧元数据库连接关掉：不关的话每保存一次配置就泄漏一个 sqlite 连接，
+            # 在 Windows 上还会把 store.db 长期占住。
+            try:
+                self.store.meta.close()
+            except Exception as exc:  # noqa: BLE001 - 关旧连接失败不影响新配置生效
+                self.logger.debug("关闭旧 store 连接失败：{}", exc)
             self.store = ChronicleStore(self.data_root, self.cfg)
             self.store.ensure_dirs()
             self.memories = MemoryStore(self.store)
         self._turns_cache.clear()  # 称呼/口径变了，缓存的轮次作废
-        self._chapter_revisions.clear()  # 排版口径可能变了，允许重写当天章节
         if not self.cfg.screening_enabled:
             # 关闭放映厅后不再参与聊天自动暂停，也不留下活动日期。
             self._screening_active_day = ""
@@ -810,60 +1396,404 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
                 ]
                 if not turns:
                     return Ok({"captured": 0})
-            # 两条通道都要先解析：这时这一轮消息还没写进记录，否则「最后一条」
-            # 会指到主人刚发的这句话本身。精确分支优先，其次模糊回忆。
-            reference = self._handle_exact_reference(turns)
-            memory = None if reference is not None else self._handle_fuzzy_memory(turns)
-            added = self._ingest(turns)
-            screening = self._maybe_pause_screening(turns)
-            catalog = self._maybe_open_catalog(turns)
-            love = self._handle_love_diary_trigger(turns)
-            xubai = self._handle_xubai_call(turns)
-            result: dict[str, Any] = {
-                "captured": len(turns),
-                "added": sum(added.values()),
-            }
-            if screening:
-                result["screening_paused"] = screening
-            if catalog:
-                result["catalog"] = catalog
-            if love is not None:
-                result["love_diary"] = love
-            if xubai is not None:
-                result["xubai_hint"] = xubai
-            if reference is not None:
-                result["turn_reference"] = reference
-            if memory is not None:
-                result["memory_cue"] = memory
-            return Ok(result)
+            return Ok(self._route_chat_turn(turns))
         except Exception as exc:  # noqa: BLE001 - 采集失败不能影响对话
             self._warn_throttled("聊天消息采集失败：{}", exc)
             return Ok({"captured": 0, "error": "capture_failed"})
 
-    def _handle_xubai_call(self, turns: list[Turn]) -> dict | None:
-        """主人点名「叙白」时，把可直接调用的动作递给她，避免她对着空气说话。
+    def _unrouted(self, turns: list[Turn]) -> list[Turn]:
+        """过滤掉已经做过 L0 路由的用户轮次（@message 与轮询双通道去重）。"""
 
-        只注入一次（``read``），不额外起一轮回复：她读到提示后自己调用工具，
-        回答仍然是同一个回合里的一次。
+        out: list[Turn] = []
+        for turn in turns:
+            if turn.role in (ROLE_USER, ROLE_UNKNOWN) and turn.fingerprint() in self._routed_turns:
+                continue
+            out.append(turn)
+        return out
+
+    def _remember_routed(self, turns: list[Turn]) -> None:
+        """记下已路由的用户轮次指纹；内存 set，上限 500。"""
+
+        for turn in turns:
+            if turn.role not in (ROLE_USER, ROLE_UNKNOWN):
+                continue
+            fp = turn.fingerprint()
+            if fp in self._routed_turns:
+                continue
+            self._routed_turns.add(fp)
+            self._routed_order.append(fp)
+        while len(self._routed_order) > 500:
+            self._routed_turns.discard(self._routed_order.popleft())
+
+    def _route_chat_turn(self, turns: list[Turn], *, ingest: bool = True) -> dict[str, Any]:
+        """L0 路由统一入口：``@message`` 实时通道与总线轮询共用。
+
+        顺序固定：日期「你想起」专线 → 精确引用 → 模糊回忆 → 记忆卡口令
+        → 拿照片口令 →（入库）→ 放映暂停 / 拾光 / 爱妻日记 / 叙白点名 / 日记提醒。
+        路由必须发生在入库之前，否则「最后一条」会指到刚发的这句话本身。
+        分工档位 ``spirit_tier``：3 档（猫娘模式）时以上叙白 L0 全部跳过（只采集入库）；
+        1 档（叙白模式）时照常全跑，猫娘那边的读类动作由工具侧拒绝；2 档（混合）两边都放行、双向判重。
+        """
+
+        if any(turn.role in (ROLE_USER, ROLE_UNKNOWN) for turn in turns):
+            # 每条用户消息都是一轮新的对话：叙白这一轮可以再「出声」一次。
+            self._xubai_spoke_turn = False
+            self._shy_said_turn = False
+        # 宿主会把插件推的消息再包成「======[系统通知]…」喂回对话流；这类回声不是主人说的话，
+# 不能拿来再跑一遍 L0（否则叙白发一次图会被自己触发的回声再处理一次）。
+        active = [
+            turn for turn in self._unrouted(turns)
+            if not harvest.looks_like_host_prompt(turn.text)
+        ]
+        if active:
+            self._turn_ts = max((float(t.ts or 0) for t in active), default=time.time())
+            user_active = [t for t in active if t.role in (ROLE_USER, ROLE_UNKNOWN)]
+            if user_active:
+                self._turn_seq += 1
+                self._last_user_text = " ".join(str(t.text or "").strip() for t in user_active)
+            for turn in active:
+                lan = str((turn.meta or {}).get("lanlan") or "").strip()
+                if lan:
+                    self._host_lanlan = lan
+        if active and any(turn.role in (ROLE_USER, ROLE_UNKNOWN) for turn in active):
+            # 新用户消息立刻把叙白从待机里叫醒。
+            self._last_user_ts = time.time()
+            self._cat_sleep = False
+            self._route_idle = 0
+            self._route_next_at = 0.0
+        if not active:
+            added = self._ingest(turns) if ingest else {}
+            return {"captured": len(turns), "added": sum(added.values()), "duplicate": True}
+        # 档位（spirit_tier）：
+        #   1（叙白模式）= 混合的 L0 全跑 + 猫娘读类动作在工具侧被拦（只留写日记/封胶囊）
+        #   2（混合）    = 下面全部 L0 口令都跑，猫娘也能调 chronicle 工具（先到先得+互相判重）
+        #   3（猫娘模式）= 叙白不抢答任何口令、不露面，只采集入库，一切靠猫娘自己调工具
+        spirit_on = self._spirit_tier() != 3
+        # 「你想起 + 日期」专线最先判断，避免被普通引用抢走（它不带【叙白】前缀）。
+        remember = self._handle_remember_cue(active) if spirit_on else None
+        l0_hit = remember is not None
+        reference = None if (l0_hit or not spirit_on) else self._handle_exact_reference(active)
+        l0_hit = l0_hit or reference is not None
+        memory = None if (l0_hit or not spirit_on) else self._handle_fuzzy_memory(active)
+        l0_hit = l0_hit or memory is not None
+        card_call = None if (l0_hit or not spirit_on) else self._handle_memory_card_call(active)
+        l0_hit = l0_hit or card_call is not None
+        photo = None if (l0_hit or not spirit_on) else self._handle_photo_request(active)
+        l0_hit = l0_hit or photo is not None
+        diary_write = None if (l0_hit or not spirit_on) else self._handle_spirit_diary_write(active)
+        l0_hit = l0_hit or diary_write is not None
+        added = self._ingest(turns) if ingest else {}
+        self._remember_routed(active)
+        screening = self._maybe_pause_screening(active)
+        catalog = self._maybe_open_catalog(active)
+        love = None if (l0_hit or not spirit_on) else self._handle_love_diary_trigger(active)
+        l0_hit = l0_hit or love is not None
+        # 本轮任一 L0 已命中就不再推点名提示。
+        xubai = None if (l0_hit or not spirit_on) else self._handle_xubai_call(active)
+        diary_moment = self._handle_diary_moment(active) if spirit_on else None
+        diary_intent = (
+            None
+            if (not spirit_on or diary_moment is not None or diary_write is not None)
+            else self._handle_diary_intent(active)
+        )
+        result: dict[str, Any] = {
+            "captured": len(turns),
+            "added": sum(added.values()),
+        }
+        if screening:
+            result["screening_paused"] = screening
+        if catalog:
+            result["catalog"] = catalog
+        if remember is not None:
+            result["remember"] = remember
+        if love is not None:
+            result["love_diary"] = love
+        if xubai is not None:
+            result["xubai_hint"] = xubai
+        if diary_moment is not None:
+            result["diary_moment"] = diary_moment
+        if diary_intent is not None:
+            result["diary_intent"] = diary_intent
+        if diary_write is not None:
+            result["spirit_diary"] = diary_write
+        if reference is not None:
+            result["turn_reference"] = reference
+        if memory is not None:
+            result["memory_cue"] = memory
+        if card_call is not None:
+            result["memory_card"] = card_call
+        if photo is not None:
+            result["photo"] = photo
+        return result
+
+    #: 主人随口一说也可能需要叙白去翻：要同时出现"找的动作"和"找的对象"。
+    XUBAI_LOOK_CUES = ("找找", "帮我找", "搜一下", "搜搜", "查一下", "翻翻", "翻一下", "有没有")
+    XUBAI_LOOK_OBJECTS = ("记录", "日记", "说过", "照片", "图片", "胶囊", "章节", "回忆", "记忆卡", "卡片")
+
+    def _handle_xubai_call(self, turns: list[Turn]) -> dict | None:
+        """用户点了精灵的名、但没命中任何 L0 规则时，才推一句极短提示（≤40 字）。
+
+        只注入一次（``read``），不额外起一轮回复。精灵名字来自配置 ``spirit_name``。
         """
 
         if self.store is None:
             return None
+        name = self._spirit_name()
         text = " ".join(
             turn.text for turn in turns if turn.role in (ROLE_USER, ROLE_UNKNOWN)
         )
-        if "叙白" not in text:
+        if name not in text:
             return None
-        pushed = self._push_to_catgirl(
-            "【叙白】我就是叙白，就在你身边。今天是 " + local_day_key() + "。"
-            "主人提到我时，不用对着空气问——"
-            "现在直接调用 chronicle 工具：问某天第 N 条用 action=get_turn（date、index），"
-            "读日记 read_diary，写日记 write_diary，封胶囊 write_capsule。"
-            "取到内容后直接念给主人听（工具给的 spoken 就是原话，别自己重述）。",
-            respond=False,
+        now = time.time()
+        # 同一句多次提到时也节流：两分钟内只说一次，别把上下文刷满。
+        if now - self._xubai_hint_at < 120:
+            return None
+        self._xubai_hint_at = now
+        pushed = self._xubai_say(
+            f"唔……谁吵醒本小精灵——是{self.cfg.master_name}呀？要查记录直接说日期和序号，或者「{name} 记忆卡 3」。",
+            level="whisper",
+            kind="wake",
         )
-        self.logger.info("[xubai] 主人提到叙白，提示已推送：pushed={}", pushed)
-        return {"hinted": True, "pushed": pushed}
+        self.logger.info("[xubai] 点名提示已推送：named=True pushed={}", pushed)
+        return {"hinted": True, "named": True, "pushed": pushed}
+
+    #: 「叙白，记一下……」——由叙白动笔写进今天的猫娘日记。
+    SPIRIT_RECORD_CUES = ("记一下", "记下来", "记进日记", "记到日记", "写进日记", "记入日记", "写日记", "帮我记", "记着", "写下来")
+    SPIRIT_RECORD_DIARY_WORDS = ("记进日记", "记到日记", "写进日记", "记入日记", "写日记", "日记里记")
+
+    def _handle_spirit_diary_write(self, turns: list[Turn]) -> dict | None:
+        """对话里叫叙白记点什么：叙白直接写进今天的猫娘日记（标「叙白代笔」），再告诉猫娘写好了。"""
+
+        if self.store is None:
+            return None
+        if not getattr(self.cfg, "cat_diary_enabled", True):
+            return None
+        name = self._spirit_name()
+        for turn in turns:
+            if turn.role not in (ROLE_USER, ROLE_UNKNOWN):
+                continue
+            raw = str(turn.text or "").strip()
+            if not raw:
+                continue
+            cue = next((item for item in self.SPIRIT_RECORD_CUES if item in raw), "")
+            if not cue:
+                continue
+            diary_word = any(item in raw for item in self.SPIRIT_RECORD_DIARY_WORDS)
+            if name not in raw and not diary_word:
+                continue
+            content = self._spirit_record_content(raw, name, cue)
+            if not content:
+                continue
+            day = local_day_key()
+            if self._l1_was_delivered(f"diary_write:{day}") or self._catgirl_already_said(content):
+                self.logger.info("[xubai] 猫娘先一步写进了日记，叙白不重复开口：{}", day)
+                return {"day": day, "written": False, "suppressed": True}
+            try:
+                result = self.store.append_cat_diary(
+                    day, content, author="spirit", author_name=name
+                )
+            except Exception as exc:  # noqa: BLE001 - 写日记失败不打扰对话
+                self._warn_throttled("叙白写日记失败：{}", exc)
+                return None
+            master = self.cfg.master_name
+            body = f"记好啦——{master}说「{content}」，写进今天的日记了。"
+            self._xubai_say(body, level="whisper", kind="diary_write")
+            self.logger.info("[xubai] 叙白代笔：{} {}", day, content[:40])
+            return {
+                "day": day,
+                "written": True,
+                "content": content,
+                "entry_id": result.get("entry_id", ""),
+            }
+        return None
+
+    @staticmethod
+    def _spirit_record_content(raw: str, name: str, cue: str) -> str:
+        """从「叙白，记一下：xxx」里取出要记的内容。"""
+
+        strip_chars = " \t\r\n：:，,。.!！~～\"“”'‘’「」『』；;——-"
+        text = raw.replace(name, " ")
+        idx = text.find(cue)
+        rest = text[idx + len(cue):] if idx >= 0 else text
+        content = rest.strip(strip_chars)
+        if not content:
+            content = text.replace(cue, " ").strip(strip_chars)
+        for lead in ("帮我", "一下吧", "一下", "吧", "，"):
+            if content.startswith(lead):
+                content = content[len(lead):].lstrip(strip_chars)
+        return " ".join(content.split())[:300]
+
+    # ── 叙白 · 拿照片（L0 口令 + L1 工具共用）────────────────────────
+
+    def _handle_photo_request(self, turns: list[Turn]) -> dict | None:
+        """「<精灵名>把12月18号 第一张照片拿出来」：直接把那张照片发到聊天里。"""
+
+        if self.store is None:
+            return None
+        for turn in turns:
+            if turn.role not in (ROLE_USER, ROLE_UNKNOWN):
+                continue
+            parsed = parse_photo_request(turn.text, self._spirit_name())
+            if parsed is None:
+                continue
+            day_text, spec = parsed
+            day = day_text or local_day_key()
+            items = self._image_items(day)
+            pos = _parse_photo_index(spec, len(items))
+            if not items or pos < 1 or pos > len(items):
+                if not items:
+                    line = f"{day} 那天没存照片呢。"
+                else:
+                    line = f"{day} 一共只有 {len(items)} 张照片，没有第 {pos} 张。"
+                self._xubai_say(line, level="whisper", kind="empty")
+                return {"day": day, "index": pos, "found": False, "total": len(items), "photo": True}
+            item = items[pos - 1]
+            path = self._image_file(day, str(item.get("filename") or ""))
+            if path is None:
+                self._xubai_say(self._xubai_empty(), level="whisper", kind="empty")
+                return {"day": day, "index": pos, "found": False, "total": len(items), "photo": True}
+            key = f"photo:{day}:{pos}"
+            if self._l1_was_delivered(key) or self._l0_was_delivered("photo", day, pos):
+                self.logger.info("[xubai] 这张照片刚才已经拿过了，不重复发：{} 第{}张", day, pos)
+                return {
+                    "day": day, "index": pos, "found": True,
+                    "total": len(items), "photo": True, "suppressed": True,
+                }
+            note = str(item.get("memory") or "")
+            # 叫叙白拿照片：叙白可见直出并要求猫娘接话（read 型推送会被宿主排到下一轮，图会晚一轮才进上下文）。
+            sent = self._emit_photo(day, pos, len(items), path, note=note, speak=True)
+            return {
+                "day": day, "index": pos, "found": True,
+                "total": len(items), "photo": True, "sent": sent,
+                "filename": str(item.get("filename") or ""),
+            }
+        return None
+
+    def _emit_photo(
+        self, day: str, pos: int, total: int, path: Path, *, note: str = "", speak: bool = True
+    ) -> bool:
+        """把当天第 pos 张照片发到聊天里（可见）。
+
+        - 1/2 档：带叙白前缀（``speak=True`` 才让猫娘接话；默认只显示不另起一轮）。
+        - 3 档（猫娘模式）：不带叙白前缀、不写叙白台词，只发图片和中性说明，
+          行为完全算猫娘自己的。
+        """
+
+        image_part = self._image_push_part(path)
+        if image_part is None:
+            if self._spirit_tier() != 3:
+                self._xubai_say(self._xubai_empty(), level="whisper", kind="empty")
+            return False
+        if self._spirit_tier() == 3:
+            body = f"{day} 的第 {pos} 张照片（共 {total} 张）"
+            if note:
+                body += f"\n图片记忆：{note[:120]}"
+            ok = self._push_to_catgirl(body, respond=False, parts=[image_part], visible=True)
+            if ok:
+                self._mark_l0_delivered("photo", day, pos)
+            return ok
+        body = f"{day} 的第 {pos} 张照片，给你拿出来了（那天一共 {total} 张）。"
+        if note:
+            body += f"\n图片记忆：「{note[:120]}」"
+        ok = self._xubai_say(
+            body,
+            level="speak" if speak else "whisper",
+            parts=[image_part],
+            kind="photo",
+            visible=True,
+        )
+        if ok:
+            self._mark_l0_delivered("photo", day, pos)
+            self._mark_spirit_answered(f"photo:{day}:{pos}", body)
+        return ok
+
+    #: 她说「要记进日记」却只停在嘴上时的触发词。
+    DIARY_INTENT_HINTS = ("记进日记", "记到日记", "写日记", "记日记", "日记里记")
+
+    def _handle_diary_intent(self, turns: list[Turn]) -> dict | None:
+        """她说「要记进日记」却没动笔时，把动作和素材递给她。
+
+        只递 `read` 提示，不额外起一轮：她下一句直接调用 chronicle 写日记。
+        """
+
+        if self.store is None:
+            return None
+        text = " ".join(turn.text for turn in turns)
+        if not any(word in text for word in self.DIARY_INTENT_HINTS):
+            return None
+        now = time.time()
+        # 十分钟内只催一次：她连说几遍也不必反复提醒。
+        if now - self._diary_intent_at < 600:
+            return None
+        self._diary_intent_at = now
+        day = local_day_key()
+        all_turns = self._turns_for(day)
+        rows = reader_mod.day_rows(
+            all_turns,
+            master_name=self.cfg.master_name,
+            catgirl_name=self.cfg.catgirl_name,
+            start=max(1, len(all_turns) - 1),
+            count=2,
+            text_limit=60,
+        )
+        material = "\n".join(
+            f"{row.get('time', '')} {row.get('speaker', '')}：{row.get('text', '')}"
+            for row in rows
+        )
+        master = self.cfg.master_name
+        body = (
+            f"那就现在动笔，不用先问{master}、也不必先宣告——写完想告诉他就再讲。\n"
+            f"直接调用 chronicle（action=write_diary），date 填 {day}，用你自己的口吻写这一段。"
+        )
+        if material:
+            body += "\n素材我替你收好了：\n" + material
+        self._xubai_say(body, level="whisper", kind="diary_write")
+        return {"diary_intent": True, "day": day}
+
+    #: 出现这些词时，这段对话很像「该写进日记」的时刻。
+    DIARY_MOMENT_HINTS = (
+        "约定", "承诺", "答应我", "永远", "第一次", "纪念", "生日", "最喜欢", "不许反悔", "一辈子",
+    )
+
+    def _handle_diary_moment(self, turns: list[Turn]) -> dict | None:
+        """对话里出现约定、誓言这类时刻时，提醒她「想写就直接写」。
+
+        只是耳语：写不写、说不说，都由她自己决定。
+        """
+
+        if self.store is None:
+            return None
+        text = " ".join(turn.text for turn in turns)
+        if len(text) < 12 or not any(word in text for word in self.DIARY_MOMENT_HINTS):
+            return None
+        now = time.time()
+        # 半小时内只提一次，免得每句「永远」都催她。
+        if now - self._diary_moment_at < 1800:
+            return None
+        self._diary_moment_at = now
+        day = local_day_key()
+        all_turns = self._turns_for(day)
+        rows = reader_mod.day_rows(
+            all_turns,
+            master_name=self.cfg.master_name,
+            catgirl_name=self.cfg.catgirl_name,
+            start=max(1, len(all_turns) - 1),
+            count=2,
+            text_limit=60,
+        )
+        material = "\n".join(
+            f"{row.get('time', '')} {row.get('speaker', '')}：{row.get('text', '')}"
+            for row in rows
+        )
+        master = self.cfg.master_name
+        body = (
+            "这一段像值得记进日记的时刻。想写就现在直接调用 chronicle（action=write_diary），"
+            f"不用先问{master}，也不必先宣告；写完想告诉他就再讲。"
+        )
+        if material:
+            body += "\n素材我替你收好了：\n" + material
+        self._xubai_say(body, level="whisper", kind="nudge")
+        return {"diary_moment": True, "day": day}
 
     def _handle_love_diary_trigger(self, turns: list[Turn]) -> dict | None:
         """主人发「爱妻日记+日期」时，把当天的每日日记递回给猫娘。
@@ -882,16 +1812,120 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
                 continue
             day = parsed or local_day_key()
             diary = self.store.read_diary(day)
-            if diary:
-                body = f"【每日日记】{day}\n{diary[:LOVE_DIARY_MAX_CHARS]}"
+            # 只把日记正文递给猫娘：标题、心情/关键词、生成声明、统计表这些生成细节不带
+            diary_text = diary_body(diary)
+            diary_key = f"diary:{day}"
+            body_preview = " ".join(diary_text.split())[:12]
+            if self._l1_was_delivered(diary_key) or (body_preview and self._catgirl_already_said(body_preview)):
+                self.logger.info("[xubai] 猫娘先一步翻到/说出了当天日记，叙白不重复开口：{}", day)
+                return {"day": day, "found": bool(diary_text), "suppressed": True}
+            if diary_text:
+                body = f"{self.cfg.master_name}要的那天日记我抄好啦（{day}）：\n{diary_text[:LOVE_DIARY_MAX_CHARS]}"
+                body += self._shy_suffix(diary_text)
             else:
-                body = f"【每日日记】{day} 还没有生成"
-            self._push_to_catgirl(body)
-            return {"day": day, "found": bool(diary)}
+                body = f"咦，{day} 的日记还没生成呢，等模型有空我再补上。"
+            self._xubai_say(body, level="whisper", kind="love_diary")
+            return {"day": day, "found": bool(diary_text)}
         return None
 
+    def _handle_remember_cue(self, turns: list[Turn]) -> dict | None:
+        """「你想起 + 日期」专线：不带【叙白】前缀，写成猫娘自己忽然想起。"""
+
+        if self.store is None:
+            return None
+        for turn in turns:
+            if turn.role not in (ROLE_USER, ROLE_UNKNOWN):
+                continue
+            parsed = parse_remember_request(turn.text)
+            if parsed is None:
+                continue
+            day, spec = parsed
+            rows = self._turns_for(day)
+            target_pos, target = 0, None
+            if spec:
+                wanted = _parse_turn_index(spec, len(rows)) or 0
+                found = reader_mod.find_turn(rows, wanted) if wanted else None
+                if found is None:
+                    self._xubai_say(self._xubai_empty(), level="whisper", kind="empty")
+                    return {
+                        "day": day, "index": wanted, "found": False,
+                        "remember": True, "total": len(rows),
+                    }
+                target_pos, target = found
+            narrative = self._day_narrative(day)
+            if target is None and not spec:
+                target_pos, target = self._pick_remember_turn(rows)
+            if target is None and not narrative:
+                self._xubai_say(self._xubai_empty(), level="whisper", kind="empty")
+                return {
+                    "day": day, "index": 0, "found": False,
+                    "remember": True, "total": len(rows),
+                }
+            lines = [f"（你忽然想起 {day} 的事）"]
+            if narrative:
+                lines.append(f"那天：{narrative}")
+            speaker = ""
+            if target is not None:
+                speaker = target.display_speaker(
+                    master_name=self.cfg.master_name, catgirl_name=self.cfg.catgirl_name
+                )
+                who = "你" if target.role == "assistant" else speaker
+                text = reader_mod.clamp_text(target.text, reader_mod.SINGLE_TEXT_LIMIT)
+                lines.append(f"当时{who}说：「{text}」")
+            # 这条专线不加叙白口吻、不加埋怨；prefix=False 不带【叙白】。
+            self._xubai_say("\n".join(lines), level="whisper", prefix=False)
+            self._mark_l0_delivered("turn", day, target_pos)
+            return {
+                "day": day,
+                "index": target_pos,
+                "found": True,
+                "remember": True,
+                "speaker": speaker,
+                "role": target.role if target is not None else "",
+            }
+        return None
+
+    def _day_narrative(self, day: str) -> str:
+        """「你想起」专线用：当天标题 + 日记首段摘要（≤2 句）。"""
+
+        if self.store is None:
+            return ""
+        parts: list[str] = []
+        try:
+            title = memo_mod.read_title(self.store, day)
+        except Exception as exc:  # noqa: BLE001 - 取不到标题就只用日记
+            self._warn_throttled("读当天标题失败：{}", exc)
+            title = ""
+        if title:
+            parts.append(title)
+        try:
+            paras = diary_paragraphs(self.store.read_diary(day) or "")
+        except Exception as exc:  # noqa: BLE001
+            self._warn_throttled("读日记失败：{}", exc)
+            paras = []
+        if paras:
+            sentences = [seg for seg in re.split(r"(?<=[。！？!?])", paras[0]) if seg.strip()]
+            summary = "".join(sentences[:2]).strip()
+            if summary:
+                parts.append(summary)
+        return "——".join(parts)
+
+    def _pick_remember_turn(self, rows: list[Turn]) -> tuple[int, Turn | None]:
+        """没写第 N 条时，挑当天最像「被记住」的一条：优先 assistant、避开检索腔。"""
+
+        pairs = list(numbered_turns(rows))
+        if not pairs:
+            return 0, None
+        assistant = [(pos, turn) for pos, turn in pairs if turn.role == "assistant"]
+        pool = assistant or pairs
+        clean_pool = [
+            (pos, turn) for pos, turn in pool if not reader_mod._is_meta(turn.text)
+        ] or pool
+        pos, turn = max(clean_pool, key=lambda item: (len(item[1].text), item[0]))
+        return pos, turn
+
     def _handle_exact_reference(self, turns: list[Turn]) -> dict | None:
-        """主人点名「10月6号第13条」时，只递"说话人 + 原文"，不带任何指令。
+        """用户点名「10月6号第13条」时，只递"日期/序号 + 说话人 + 原文"，不带任何指令。
 
         ``visibility=[]``：只进猫娘的上下文，不在聊天窗口里显示。
         """
@@ -901,7 +1935,7 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
         for turn in turns:
             if turn.role not in (ROLE_USER, ROLE_UNKNOWN):
                 continue
-            parsed = parse_turn_reference(turn.text)
+            parsed = parse_turn_reference(turn.text, self._spirit_name())
             if parsed is None:
                 continue
             day, spec = parsed
@@ -910,15 +1944,34 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
             wanted = _parse_turn_index(spec, len(rows)) or 0
             found = reader_mod.find_turn(rows, wanted) if wanted else None
             if found is None:
-                self._push_to_catgirl("【引用原文】未找到该条记录")
+                self._xubai_say(self._xubai_empty(), level="whisper", kind="empty")
                 return {"day": day, "index": wanted, "found": False, "total": len(rows)}
             position, row = found
             speaker = row.display_speaker(
                 master_name=self.cfg.master_name, catgirl_name=self.cfg.catgirl_name
             )
             text = reader_mod.clamp_text(row.text, reader_mod.SINGLE_TEXT_LIMIT)
-            self._push_to_catgirl(
-                "\n".join(("【引用原文】", f"说话人：{speaker}", f"原文：{text}"))
+            key = f"turn:{day}:{position}"
+            if self._l1_was_delivered(key) or self._catgirl_already_said(text):
+                self._mark_l0_delivered("turn", day, position)
+                self.logger.info("[xubai] 猫娘先一步拿到/说出了这条，叙白不重复开口：{} 第{}条", day, position)
+                return {
+                    "day": day,
+                    "index": position,
+                    "found": True,
+                    "speaker": speaker,
+                    "role": row.role,
+                    "suppressed": True,
+                }
+            body = f"{speaker}那天说过：「{text}」"
+            body += self._shy_suffix(row.text)
+            # 点名叙白：可见直出并要求猫娘接话，宿主会立即投递（耳语会被排到下一轮才补送）。
+            ok = self._xubai_say(body, level="speak", kind="exact", visible=True)
+            if ok:
+                self._mark_spirit_answered(key, body)
+            self._mark_l0_delivered("turn", day, position)
+            self.logger.info(
+                "[xubai] 精确引用直出：{} 第{}条（{}）", day, position, speaker
             )
             return {
                 "day": day,
@@ -928,6 +1981,100 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
                 "role": row.role,
             }
         return None
+
+    #: 「<精灵名> 记忆卡 <序号或名称>」——记忆卡调用口令。
+    def _card_call_query(self, turns: list[Turn]) -> str | None:
+        name = re.escape(self._spirit_name())
+        pattern = re.compile(
+            rf"{name}\s*[，,、:：]?\s*记忆卡\s*(?:[#＃]|第)?\s*(.*)", re.S
+        )
+        for turn in turns:
+            if turn.role not in (ROLE_USER, ROLE_UNKNOWN):
+                continue
+            match = pattern.search(str(turn.text or ""))
+            if match:
+                return " ".join(match.group(1).split()).strip()
+        return None
+
+    def _handle_memory_card_call(self, turns: list[Turn]) -> dict | None:
+        """主人说「叙白 记忆卡 3」或「叙白 记忆卡 油菜花」时，把那张卡递进猫娘上下文。"""
+
+        if self.store is None:
+            return None
+        query = self._card_call_query(turns)
+        if query is None:
+            return None
+        started = time.perf_counter()
+        try:
+            cards = self._load_memory_cards()
+            resolved = memories_mod.resolve_card(cards, query)
+        except Exception as exc:  # noqa: BLE001 - 翻卡失败不影响对话
+            self._warn_throttled("记忆卡调用失败：{}", exc)
+            self._record_tool_call(
+                entry="memory_card",
+                source="chat",
+                ok=False,
+                started=started,
+                args={"query": query},
+                error=str(exc),
+            )
+            return {"query": query, "found": False, "reason": "error"}
+        card = resolved.get("card")
+        payload: dict[str, Any] = {"query": query, "found": bool(card)}
+        if card is not None:
+            card_key = f"card:{card.get('seq')}"
+            if self._l1_was_delivered(card_key) or self._catgirl_already_said(str(card.get("title") or ""), window=60.0):
+                self._mark_l0_delivered("card", str(card.get("seq") or ""), 0)
+                self.logger.info("[xubai] 猫娘先一步翻到/说出了这张记忆卡，叙白不重复开口：#{}", card.get("seq"))
+                payload.update({"seq": card.get("seq"), "title": card.get("title", ""), "suppressed": True})
+                return payload
+        if card is None:
+            payload["reason"] = str(resolved.get("reason") or "no_match")
+            candidates = [
+                {"seq": item.get("seq"), "title": item.get("title")}
+                for item in (resolved.get("matches") or [])[:3]
+            ]
+            if candidates:
+                payload["candidates"] = candidates
+            self._xubai_say(self._xubai_empty(), level="whisper", kind="empty")
+            self._record_tool_call(
+                entry="memory_card",
+                source="chat",
+                ok=False,
+                started=started,
+                args={"query": query},
+                error=payload["reason"],
+                result=payload,
+            )
+            return payload
+        body = (
+            f"第 {card.get('seq')} 张记忆卡，{self.cfg.master_name}收着的这张：\n"
+            + memories_mod.format_card(card)
+        )
+        body += self._shy_suffix(
+            " ".join(str(card.get(key) or "") for key in ("title", "summary", "content"))
+        )
+        ok = self._xubai_say(body, level="speak", kind="card", visible=True)
+        if ok:
+            self._mark_spirit_answered(f"card:{card.get('seq')}", body)
+        self._mark_l0_delivered("card", str(card.get("seq") or ""), 0)
+        self.logger.info("[xubai] 记忆卡直出：#{}", card.get("seq"))
+        payload.update(
+            {
+                "seq": card.get("seq"),
+                "title": card.get("title", ""),
+                "reason": resolved.get("reason") or "",
+            }
+        )
+        self._record_tool_call(
+            entry="memory_card",
+            source="chat",
+            ok=True,
+            started=started,
+            args={"query": query},
+            result=payload,
+        )
+        return payload
 
     def _happened_note(self, day: str) -> str:
         """「发生了什么」：优先当天模型写的日记，其次当天备忘录，都没有返回空串。
@@ -979,21 +2126,34 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
             if not hits:
                 # 随口陈述（不是问句）没找到就闭嘴，别往她上下文里塞噪音
                 if asks_recall(turn.text):
-                    self._push_to_catgirl("【回忆线索】没有找到相关记录")
+                    self._xubai_say(self._xubai_empty(), level="whisper", kind="empty")
                     return {"keyword": keyword, "found": False, "notified": True}
                 return None
             # "想起"是她自己说的话：优先取她那一条，别把主人当时的一句追问当回忆
             hit = next((item for item in hits if item.get("role") == "assistant"), hits[0])
-            lines = [
-                "【回忆线索】",
-                f"时间：{hit['date']}",
-                f"说话人：{hit['speaker']}",
-                f"内容：{hit['snippet']}",
-            ]
+            hit_key = f"turn:{hit['date']}:{int(hit.get('index') or 0)}"
+            if self._l1_was_delivered(hit_key) or self._catgirl_already_said(str(hit.get("snippet") or "")):
+                self._mark_l0_delivered("turn", hit["date"], hit.get("index") or 0)
+                self.logger.info("[xubai] 猫娘先一步翻到/说出了这条，叙白不重复开口：{}", hit_key)
+                return {
+                    "keyword": keyword,
+                    "found": True,
+                    "day": hit["date"],
+                    "index": hit["index"],
+                    "suppressed": True,
+                }
+            who = hit.get("speaker") or self.cfg.master_name
+            lines = [f"翻到啦——{who}在{hit['date']}说过：「{hit['snippet']}」"]
             happened = self._happened_note(hit["date"])
             if happened:
-                lines.append(f"发生了什么：{happened}")
-            self._push_to_catgirl("\n".join(lines))
+                lines.append(f"那天大概是这样：{happened}")
+            body = "\n".join(lines) + self._shy_suffix(
+                f"{hit.get('snippet', '')} {happened}"
+            )
+            ok = self._xubai_say(body, level="speak", kind="fuzzy", visible=True)
+            if ok:
+                self._mark_spirit_answered(hit_key, body)
+            self._mark_l0_delivered("turn", hit["date"], hit.get("index") or 0)
             return {
                 "keyword": keyword,
                 "found": True,
@@ -1046,49 +2206,6 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
             self._warn_throttled("放映厅自动暂停失败：{}", exc)
             return None
 
-    def _wrap_entry_audit(self, name: str, fn):
-        """给路由入口套一层审计：Agent 与前端调用都会留下记录。
-
-        在 ``chronicle`` 工具内部时（ctx.source == "llm"）不重复记录，
-        那一层由 ``tool_chronicle`` 自己写一条。
-        """
-
-        if getattr(fn, "__chronicle_audited__", False):
-            return fn
-        entry_id = name[len("entry_"):]
-
-        @functools.wraps(fn)
-        async def _audited(router_self, *args, **kwargs):
-            ctx = _AUDIT_CTX.get()
-            if (ctx and ctx.get("source") == "llm") or entry_id in _AUDIT_SKIP_ENTRIES:
-                return await _await_maybe(fn(router_self, *args, **kwargs))
-            started = time.perf_counter()
-            try:
-                result = await _await_maybe(fn(router_self, *args, **kwargs))
-            except Exception as exc:  # noqa: BLE001 - 记录后照常抛给宿主
-                self._record_tool_call(
-                    entry=entry_id,
-                    source="entry",
-                    ok=False,
-                    started=started,
-                    args=kwargs,
-                    error=str(exc),
-                )
-                raise
-            failed = type(result).__name__ == "Err"
-            self._record_tool_call(
-                entry=entry_id,
-                source="entry",
-                ok=not failed,
-                started=started,
-                args=kwargs,
-                error=str(getattr(result, "error", "")) if failed else "",
-            )
-            return result
-
-        _audited.__chronicle_audited__ = True
-        return _audited
-
     def _prune_tool_calls(self) -> None:
         """启动时清掉 30 天前的工具调用记录；失败只记一条警告。"""
 
@@ -1115,27 +2232,19 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
         started: float,
         args: dict | None = None,
         error: str = "",
+        result: Any = None,
     ) -> None:
         """把一次工具/入口调用追加到 ``tool_calls/<日期>.jsonl``。
 
-        只记调用元信息，不记正文（正文可能很长或私密）；任何异常都吞掉，
+        记录动作、参数摘要、结果摘要（是否命中、条数、口播预览）、耗时与错误；
+        正文类参数（日记/胶囊正文等）不落盘。任何异常都吞掉，
         浏览页的审计记录不能影响真实调用。
         """
 
         try:
             root = Path(self.data_root) / "tool_calls"
             root.mkdir(parents=True, exist_ok=True)
-            brief = {}
-            for key, value in (args or {}).items():
-                # 正文可能很长或私密，审计只留元信息。
-                if key in ("text", "content", "body"):
-                    continue
-                if isinstance(value, str):
-                    brief[key] = value if len(value) <= 80 else value[:80] + "…"
-                elif value in (None, ""):
-                    continue
-                else:
-                    brief[key] = value
+            brief = _audit_args(args)
             day = local_day_key()
             row = {
                 "ts": time.time(),
@@ -1146,6 +2255,7 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
                 "ok": bool(ok),
                 "ms": int((time.perf_counter() - started) * 1000),
                 "args": brief,
+                "result": _audit_result(result),
                 "error": str(error)[:200],
             }
             with (root / f"{day}.jsonl").open("a", encoding="utf-8") as handle:
@@ -1153,20 +2263,70 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
         except Exception as exc:  # noqa: BLE001 - 审计失败不影响调用
             self._warn_throttled("工具调用记录写入失败：{}", exc)
 
-    def _push_to_catgirl(self, text: str, *, respond: bool = False) -> bool:
-        """把一段内容只递给猫娘（不显示在聊天里）；返回是否成功提交。
+    def _target_lanlan(self) -> str | None:
+        """这一条推送该递给哪个角色。
 
+        宿主 ``push_message`` 只有带 ``target_lanlan`` 才知道归属，缺了会被整条
+        reroute 到 YUI（``proactive_message rerouted: lanlan=None missing``）。
+        先用宿主给的"最近触发角色"，退回配置里的猫娘名，都没有才交给宿主兜底。
+        """
+
+        for getter in (
+            lambda: getattr(self.ctx, "_current_lanlan", ""),
+            lambda: getattr(self, "_host_lanlan", ""),
+            lambda: getattr(self.cfg, "catgirl_name", ""),
+        ):
+            try:
+                name = str(getter() or "").strip()
+            except Exception:  # noqa: BLE001 - 取值失败按没有处理
+                name = ""
+            if name:
+                return name
+        return None
+
+    def _push_message_compat(self, **kwargs: Any) -> Any:
+        """调宿主 push_message，并保证 ``target_lanlan`` 不会因版本差异炸掉。
+
+        正常情况带上 ``target_lanlan``（不带会被宿主 reroute 到 YUI）；
+        万一运行时宿主不认这个参数（TypeError），退回旧调用方式，至少还能送达。
+        """
+
+        kwargs.setdefault("target_lanlan", self._target_lanlan())
+        try:
+            return self.push_message(**kwargs)
+        except TypeError:
+            if "target_lanlan" not in kwargs:
+                raise
+            kwargs.pop("target_lanlan", None)
+            self.logger.warning("宿主 push_message 不接受 target_lanlan，已退回无归属推送")
+            return self.push_message(**kwargs)
+
+    def _push_to_catgirl(
+        self,
+        text: str,
+        *,
+        respond: bool = False,
+        parts: list[dict] | None = None,
+        visible: bool = False,
+    ) -> bool:
+        """把一段内容递给猫娘；返回是否成功提交。
+
+        ``visible=False``（默认）只进猫娘上下文、不在聊天窗口里显示；
+        ``visible=True``（发照片这类要给她/主人看到的）用 ``visibility=["chat"]`` 显示在聊天里。
         ``respond=True`` 时用 ``ai_behavior="respond"``：她会真的开口回应，
         用来「催」她做事（如补写胶囊）；默认 ``read`` 只让她读到、不打扰对话。
         """
 
         try:
-            result = self.push_message(
+            payload: list[dict] = [{"type": "text", "text": text}]
+            if parts:
+                payload.extend(parts)
+            result = self._push_message_compat(
                 source=PLUGIN_ID,
-                visibility=[],
+                visibility=["chat"] if visible else [],
                 ai_behavior="respond" if respond else "read",
-                parts=[{"type": "text", "text": text}],
-                priority=4,
+                parts=payload,
+                priority=5 if visible else 4,
             )
             if isinstance(result, dict) and not result.get("submitted", False):
                 self.logger.info("递送内容给猫娘失败：{}", result.get("reason"))
@@ -1176,18 +2336,363 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
             self._warn_throttled("递送内容给猫娘失败：{}", exc)
             return False
 
+    def _spirit_name(self) -> str:
+        """配置里的记录精灵名字（默认「叙白」）；空白或非法时回落默认值。"""
+
+        name = " ".join(str(getattr(self.cfg, "spirit_name", "") or "").split())
+        return name or voice_mod.DEFAULT_NAME
+
+    def _spirit_tier(self) -> int:
+        """叙白/猫娘档位：1=叙白模式，2=混合（默认），3=猫娘模式。"""
+
+        raw = getattr(self.cfg, "spirit_tier", 2)
+        try:
+            tier = int(raw)
+        except (TypeError, ValueError):
+            return 2
+        return tier if tier in config_mod.SPIRIT_TIERS else 2
+
+    def _sync_tool_description(self) -> None:
+        """精灵名/档位改了以后，把猫娘那边的 chronicle 工具描述同步成最新。"""
+
+        description = chronicle_tool_description(
+            self._spirit_name(),
+            self._spirit_tier(),
+            self.cfg.master_name,
+        )
+        tools = getattr(self, "_llm_tools", None)
+        if isinstance(tools, dict) and isinstance(tools.get("chronicle"), dict):
+            meta = dict(tools["chronicle"])
+            meta["description"] = description
+            for key in ("schema", "function", "tool"):
+                inner = meta.get(key)
+                if isinstance(inner, dict) and "description" in inner:
+                    inner = dict(inner)
+                    inner["description"] = description
+                    meta[key] = inner
+            tools["chronicle"] = meta
+            notify = getattr(self, "_notify_llm_tool_registered", None)
+            if callable(notify):
+                try:
+                    notify(meta)
+                    return
+                except Exception as exc:  # noqa: BLE001 - 通知失败再试注册入口
+                    self.logger.debug("重新通知工具描述失败：{}", exc)
+        register = getattr(self, "register_llm_tool", None)
+        if not callable(register):
+            return
+        try:
+            result = register(
+                name="chronicle",
+                description=description,
+                parameters=CHRONICLE_TOOL_PARAMS,
+                handler=self.tool_chronicle,
+            )
+        except Exception as exc:  # noqa: BLE001 - 同步失败不影响记录功能
+            self.logger.debug("同步 chronicle 工具描述失败：{}", exc)
+            return
+        if inspect.isawaitable(result):
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                close = getattr(result, "close", None)
+                if callable(close):
+                    close()
+                return
+            loop.create_task(_await_maybe(result))
+
+    def _shy_suffix(self, record_text: str) -> str:
+        """L0 直出的记录正文能明确判断心情时，末尾补一句叙白的调侃；同一轮最多一句。"""
+
+        if self._shy_said_turn:
+            return ""
+        line = voice_mod.tease_line(record_text, master_name=self.cfg.master_name)
+        if not line:
+            return ""
+        self._shy_said_turn = True
+        return "\n" + line
+
+    def _mark_l0_delivered(self, kind: str, ident: str, index: int | None = 0) -> None:
+        """记下刚刚由 L0 直出的记录，供 L1 工具同轮去重。"""
+
+        key = f"{kind}:{ident}:{int(index or 0)}"
+        self._l0_delivered[key] = time.time()
+        self._l0_delivered.move_to_end(key)
+        while len(self._l0_delivered) > 200:
+            self._l0_delivered.popitem(last=False)
+
+    def _l0_was_delivered(
+        self, kind: str, ident: Any, index: int | None = 0, *, ttl: float = 180.0
+    ) -> bool:
+        """这条记录是不是刚才已经由 L0 直出给猫娘了（默认 3 分钟内有效）。"""
+
+        key = f"{kind}:{ident}:{int(index or 0)}"
+        stamp = self._l0_delivered.get(key)
+        if stamp is None:
+            return False
+        return (time.time() - stamp) <= ttl
+
+    def _xubai_say(
+        self,
+        text: str,
+        *,
+        level: str = "whisper",
+        parts: list[dict] | None = None,
+        prefix: bool = True,
+        kind: str = "default",
+        opener: str | None = None,
+        visible: bool = False,
+    ) -> bool:
+        """精灵说话的唯一出口。
+
+        - ``silent``：只写日志（写盘、统计这类她不必知道的事）；
+        - ``whisper``：递进她的上下文但不打断，她下一次开口时自然带上；
+        - ``speak``：让她真的开口；同一回合最多一次，多余自动降级成 whisper。
+        - ``prefix=False``：不加「叙白（动作）」头（「你想起」专线用）。
+        - ``visible=True``：显示在聊天窗口里（发照片时用；默认只进猫娘上下文）。
+        - ``kind``：按本轮调用的东西挑开场动作（exact/photo/card/love_diary/diary_write/
+          capsule/wake/fuzzy/empty/nudge/default），随机且避开猫娘刚写过的动作。
+        """
+
+        action = ""
+        if prefix:
+            clean = self._spirit_name()
+            body_text = str(text or "").strip()
+            if body_text.startswith(clean + "（"):
+                body = body_text
+            else:
+                avoid = list(self._recent_openers) + self._catgirl_recent_actions()
+                action = str(opener or "").strip() or voice_mod.pick_opener(kind, avoid=avoid)
+                body = voice_mod.stamp(body_text, clean, kind=kind, opener=action)
+        else:
+            body = str(text or "").strip()
+        if not body:
+            return False
+        if level == "silent":
+            self.logger.debug("{}（静默）：{}", self._spirit_name(), body[:120])
+            return False
+        if level == "speak" and not self._xubai_claim_speak():
+            level = "whisper"
+        # 配置 spirit_auto_reply 打开时，叙白的每条耳语都让猫娘主动接话；默认关闭。
+        respond = level == "speak" or (
+            level == "whisper" and bool(getattr(self.cfg, "spirit_auto_reply", False))
+        )
+        ok = self._push_to_catgirl(body, respond=respond, parts=parts, visible=visible)
+        if ok and prefix and action:
+            self._recent_openers.append(action)
+            self._record_spirit_line(action, str(text or "").strip())
+        self.logger.info(
+            "[xubai] {} {}：{}", level, "已递送" if ok else "递送失败", body[:160].replace("\n", " / ")
+        )
+        return ok
+
+    def _record_spirit_line(self, action: str, speech: str) -> None:
+        """把叙白说的话按「（动作）台词」追加进当天聊天记录（说话人是叙白，不动旧记录）。"""
+
+        if self.store is None:
+            return
+        body = str(speech or "").strip()
+        if not action or not body:
+            return
+        try:
+            line = Turn(
+                ts=time.time(),
+                text=f"（{action}）{body}",
+                role=ROLE_SPIRIT,
+                speaker=self._spirit_name(),
+                source="spirit",
+            )
+            self.store.append_turns([line])
+        except Exception as exc:  # noqa: BLE001 - 记录失败不影响对话
+            self._warn_throttled("记录叙白台词失败：{}", exc)
+
+    def _recent_assistant_turns(self, window: float = 600.0) -> list[Turn]:
+        """今天最近几条猫娘的发言（用于避免动作撞车 / 她已经答过就不重复开口）。"""
+
+        if self.store is None:
+            return []
+        now = time.time()
+        try:
+            turns = self._turns_for(local_day_key())
+        except Exception:  # noqa: BLE001
+            return []
+        # 只看「主人这次开口之后」猫娘说的话：更早的助手发言可能正是被回忆的原文本身。
+        user_cutoff = max(
+            float(getattr(self, "_turn_ts", 0.0) or 0.0),
+            max((float(t.ts or 0) for t in turns if t.role == ROLE_USER), default=0.0),
+        )
+        picked: list[Turn] = []
+        for turn in reversed(turns):
+            if turn.role != ROLE_ASSISTANT:
+                continue
+            if now - float(turn.ts or 0) > window:
+                break
+            if float(turn.ts or 0) <= user_cutoff:
+                continue
+            picked.append(turn)
+            if len(picked) >= 3:
+                break
+        return picked
+
+    def _catgirl_recent_actions(self) -> list[str]:
+        """猫娘最近发言里括号中的动作描写，叙白挑开场时要避开。"""
+
+        actions: list[str] = []
+        for turn in self._recent_assistant_turns(300.0):
+            actions.extend(
+                item.strip()
+                for item in re.findall(r"[（(]([^（）()]{1,24})[）)]", turn.text or "")
+                if item.strip()
+            )
+        return actions
+
+    def _catgirl_already_said(self, snippet: str, *, window: float = 180.0) -> bool:
+        """猫娘刚说过同一段内容（她先答了）就返回 True，叙白不再重复开口。"""
+
+        body = " ".join(str(snippet or "").split())
+        if len(body) < 6:
+            return False
+        probe = body[:12]
+        for turn in self._recent_assistant_turns(window):
+            if probe and probe in " ".join(turn.text.split()):
+                return True
+        return False
+
+    def _note_l1_delivery(self, act: str, date: str, text: str, index: int, result: dict) -> None:
+        """记住猫娘刚用 L1 工具拿到了什么，供 L0 直出前判重（她先调用了，叙白就不开口）。"""
+
+        if not isinstance(result, dict) or result.get("is_error"):
+            return
+        now = time.time()
+
+        def mark(key: str) -> None:
+            self._l1_delivered[key] = now
+            self._l1_delivered.move_to_end(key)
+            while len(self._l1_delivered) > 200:
+                self._l1_delivered.popitem(last=False)
+
+        out = result.get("output") if isinstance(result.get("output"), dict) else result
+        if act == "get_turn":
+            if out.get("found") or result.get("found"):
+                day = str(out.get("date") or result.get("date") or self._normalize_day(date) or local_day_key())
+                pos = out.get("index") or result.get("index") or index
+                if pos:
+                    mark(f"turn:{day}:{int(pos)}")
+        elif act == "look":
+            for hit in (result.get("results") or out.get("results") or []):
+                if not isinstance(hit, dict):
+                    continue
+                if hit.get("date") and hit.get("index"):
+                    mark(f"turn:{hit['date']}:{int(hit['index'])}")
+        elif act == "memory_card":
+            seq = result.get("seq") or out.get("seq")
+            if result.get("found") and seq:
+                mark(f"card:{seq}")
+        elif act in ("read_diary", "write_diary"):
+            day = str(result.get("day") or out.get("day") or self._normalize_day(date) or local_day_key())
+            mark(f"{'diary' if act == 'read_diary' else 'diary_write'}:{day}")
+        elif act == "read_capsule":
+            day = str(result.get("unlock_day") or out.get("unlock_day") or date or "")
+            if day:
+                mark(f"capsule:{day}")
+        elif act == "send_image":
+            day = str(result.get("day") or out.get("day") or self._normalize_day(date) or local_day_key())
+            pos = result.get("index") or out.get("index") or index
+            if pos and (result.get("image_sent") or out.get("image_sent")):
+                mark(f"photo:{day}:{int(pos)}")
+
+    def _l1_was_delivered(self, key: str, *, ttl: float = 180.0) -> bool:
+        stamp = self._l1_delivered.get(key)
+        if stamp is None:
+            return False
+        return (time.time() - stamp) <= ttl
+
+    def _llm_turn_already_served(self, key: str, *, ttl: float = 180.0) -> bool:
+        """这一轮用户消息里，猫娘是不是已经通过工具拿到过同一条内容。"""
+
+        stamp = self._llm_turn_delivered.get((self._turn_seq, key))
+        if stamp is None:
+            return False
+        return (time.time() - stamp) <= ttl
+
+    def _mark_llm_turn_served(self, key: str) -> None:
+        """记下这一轮已经用工具交回给猫娘的内容（只在当前用户消息轮次内有效）。"""
+
+        self._llm_turn_delivered[(self._turn_seq, key)] = time.time()
+        self._llm_turn_delivered.move_to_end((self._turn_seq, key))
+        while len(self._llm_turn_delivered) > 200:
+            self._llm_turn_delivered.popitem(last=False)
+
+    @staticmethod
+    def _norm_request_text(text: Any) -> str:
+        """比较「同一句用户请求」时把空白和常见标点去掉。"""
+
+        return re.sub(r"[\s，,。.？?！!、；;：:]+", "", str(text or ""))
+
+    def _mark_spirit_answered(self, key: str, spoken: str = "") -> None:
+        """记下这一轮叙白已经可见回答过的内容（附原话与请求原文），供工具/入口拦截。"""
+
+        self._spirit_answered[key] = {
+            "seq": self._turn_seq,
+            "req": self._norm_request_text(self._last_user_text),
+            "spoken": str(spoken or "").strip(),
+            "ts": time.time(),
+        }
+        self._spirit_answered.move_to_end(key)
+        while len(self._spirit_answered) > 200:
+            self._spirit_answered.popitem(last=False)
+
+    def _spirit_answer_for(
+        self, key: str, *, request: str = "", ttl: float = 180.0
+    ) -> dict[str, Any] | None:
+        """这一轮叙白是否已经可见回答过这条；有则返回记录（含原话），没有返回 None。
+
+        - 给了 ``request``（宿主后台代理入口会带 latest_user_request）：按请求原文比对，
+          中间混进别的轮次也不会漏拦。
+        - 没给 ``request``（猫娘自己的工具调用）：按当前轮次号比对。
+        """
+
+        rec = self._spirit_answered.get(key)
+        if not isinstance(rec, dict):
+            return None
+        if (time.time() - float(rec.get("ts") or 0.0)) > ttl:
+            return None
+        if request:
+            if self._norm_request_text(request) != rec.get("req"):
+                return None
+        elif rec.get("seq") != self._turn_seq:
+            return None
+        return rec
+
+    def _xubai_claim_speak(self) -> bool:
+        """申请这一回合的「出声」名额；已经用掉就返回 False（防止双回复）。"""
+
+        if self._xubai_spoke_turn:
+            return False
+        self._xubai_spoke_turn = True
+        return True
+
+    def _xubai_empty(self) -> str:
+        """翻不到东西时的一句呆萌回复。"""
+
+        return voice_mod.pick(voice_mod.EMPTY_LINES, "我没查到呢")
+
+    def _xubai_health(self, key: str, text: str) -> bool:
+        """健康类耳语：同一进程里同一件事只说一次，避免刷屏。"""
+
+        if key in self._xubai_health_said:
+            return False
+        self._xubai_health_said.add(key)
+        return self._xubai_say(text, level="whisper")
+
     @timer_interval(id="harvest_tick", seconds=60, auto_start=True)
     async def harvest_tick(self, **_):
-        """每分钟从总线补录一次，并定期刷新当天的章节文件。
+        """每分钟从总线补录一次（章节改为按需生成，这里不再重排）。
 
         后台静默执行：补录结果只写进插件日志，不再通过宿主推"系统通知"让猫娘汇报。
         """
 
         result = await self._harvest_from_bus()
-        try:
-            await self._refresh_today_chapter()
-        except Exception as exc:  # noqa: BLE001
-            self._warn_throttled("刷新当天章节失败：{}", exc)
         # 每分钟一拍，只写 debug，避免长期运行时日志文件不断膨胀。
         self.logger.debug(
             "harvest_tick 静默完成：polled={}, added={}, days={}, notes={}",
@@ -1195,28 +2700,104 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
         )
         return Ok(result)
 
-    @timer_interval(id="finalize_tick", seconds=600, auto_start=True)
-    async def finalize_tick(self, **_):
-        """每天 FINALIZE_HOUR 点（默认 18:00）开始结算前一天的章节 + 每日日记。
+    @timer_interval(id="route_tick", seconds=1, auto_start=True)
+    async def route_tick(self, **_):
+        """轻量轮询：把新到的用户消息送进 L0 路由（@message 不触发时的主入口）。
 
-        调度规则：
-        - 18:00 第一次尝试；
-        - 失败则每 10 分钟（FINALIZE_RETRY_SECONDS）重试一次；
-        - 当天最多 FINALIZE_MAX_ATTEMPTS 次（含首次），全部失败则当天不再尝试；
-        - 跨天自动重置计数；若 18:00 程序没开，开机后第一拍会立即补一次。
-
-        全程静默：不向聊天推系统通知，结果只写插件日志。
-        备忘录整理（_auto_tidy_memo）每次心跳都跑，它自身幂等。
+        低功耗三档：醒着（最近 5 分钟有对话）1 秒一拍；打盹（5~30 分钟无对话）3 秒；
+        睡觉（猫娘变猫，或超过 30 分钟无对话）5 秒——叫「叙白」也会在 5 秒内被听见并唤醒。
+        插件尚未就绪或没有会话时直接跳过。
         """
 
-        # 备忘录整理幂等且轻量，每次心跳都执行（不论是否到 18:00）
-        tidy = await self._auto_tidy_memo()
+        if not self._ready or self.store is None:
+            return Ok({"skipped": "not_ready"})
+        now = time.time()
+        if now < self._route_next_at:
+            return Ok({"skipped": "backoff"})
+        result = await self._harvest_from_bus()
+        state = self._power_state(now)
+        self._power_state_seen = state
+        if int(result.get("routed_user") or 0) > 0:
+            self._route_idle = 0
+            delay = POWER_POLL_AWAKE
+        elif state == "sleep":
+            self._route_idle = 0
+            delay = POWER_POLL_SLEEP
+        elif state == "doze":
+            self._route_idle = 0
+            delay = POWER_POLL_DOZE
+        else:
+            self._route_idle += 1
+            delay = POWER_POLL_AWAKE if self._route_idle < 10 else min(
+                5.0, POWER_POLL_AWAKE + self._route_idle / 10.0
+            )
+        self._route_next_at = now + delay
+        return Ok(
+            {
+                key: result.get(key)
+                for key in ("polled", "added", "routed_user", "skipped")
+                if key in result
+            }
+        )
+
+    def _power_state(self, now: float | None = None) -> str:
+        """低功耗状态：awake / doze / sleep（猫娘变猫或长时间无对话都算 sleep）。"""
+
+        moment = time.time() if now is None else float(now)
+        if self._cat_sleep:
+            return "sleep"
+        idle = moment - float(self._last_user_ts or 0.0)
+        if idle >= POWER_SLEEP_SECONDS:
+            return "sleep"
+        if idle >= POWER_DOZE_SECONDS:
+            return "doze"
+        return "awake"
+
+    def _note_cat_sleep(self, turns: list[Turn]) -> None:
+        """从宿主的系统环境提示里判断猫娘是不是「变成猫在睡」。"""
+
+        latest: Turn | None = None
+        for turn in turns:
+            if turn.role != "system":
+                continue
+            text = str(turn.text or "")
+            if not any(
+                key in text
+                for key in ("变成猫咪的样子", "变成猫", "把你叫回来", "把你叫醒", "叫回来了")
+            ):
+                continue
+            if latest is None or float(turn.ts or 0) >= float(latest.ts or 0):
+                latest = turn
+        if latest is None:
+            return
+        text = str(latest.text or "")
+        waking = any(key in text for key in ("把你叫回来", "把你叫醒", "叫回来了"))
+        talking_later = any(
+            turn.role in (ROLE_USER, ROLE_UNKNOWN)
+            and float(turn.ts or 0) > float(latest.ts or 0)
+            for turn in turns
+        )
+        self._cat_sleep = (not waking) and ("睡" in text) and not talking_later
+
+    @timer_interval(id="finalize_tick", seconds=600, auto_start=True)
+    async def finalize_tick(self, **_):
+        """整理「昨天」这一天的全部产出：标题、备忘录、记忆卡、日记。
+
+        规则（按"只整理前一天"锁定）：
+        - 只处理**昨天**这一天，素材因此固定不变，所有任务共用同一份前缀；
+        - 一次心跳内按序把还没做的任务补完，任务级失败自动重试；
+        - 整体失败则每 10 分钟重试，当天最多 FINALIZE_MAX_ATTEMPTS 次，
+          次日继续；成功则当天不再重复。
+
+        全程静默：不向聊天推系统通知，结果只写插件日志与 ``llm_calls.jsonl``。
+        """
 
         if not self.cfg.finalize_enabled or self.store is None:
             return Ok({})
 
         now = time.time()
         today = local_day_key(now)
+        yesterday = local_day_key(now - 86400)
         state = self.store.load_state()
         sched = state.get("finalize_schedule") or {}
 
@@ -1238,31 +2819,27 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
             self.store.save_state(state)
             already_saved = True
 
-        # 今天已成功 → 直接返回
-        if sched.get("succeeded"):
+        if sched.get("succeeded") or sched.get("gave_up"):
+            return Ok({})
+
+        # 昨天没有原话、日记与备忘录也都齐了 → 没什么可做
+        if not await asyncio.to_thread(self.store.load_turns, yesterday):
             if state.get("finalize_schedule") != sched:
                 _save()
             return Ok({})
-
-        # 今天已放弃（3 次都失败）→ 直接返回
-        if sched.get("gave_up"):
-            return Ok({})
-
-        # 还没到 18:00 → 等到点
-        if time.localtime(now).tm_hour < FINALIZE_HOUR:
-            if state.get("finalize_schedule") != sched:
-                _save()
+        if self.store.has_diary(yesterday) and memo_mod.read_tidy_mark(self.store, yesterday):
+            sched["succeeded"] = True
+            _save()
+            self.logger.info("finalize_tick：{} 的日记与备忘录都已齐，跳过", yesterday)
             return Ok({})
 
         attempts = int(sched.get("attempts", 0))
-
-        # 超过最大次数 → 标记当日放弃
         if attempts >= FINALIZE_MAX_ATTEMPTS:
             sched["gave_up"] = True
             _save()
             self.logger.warning(
-                "finalize_tick：今天已尝试 {} 次均未成功，当日不再重试，等明天 {}:00",
-                FINALIZE_MAX_ATTEMPTS, FINALIZE_HOUR,
+                "finalize_tick：今天已尝试 {} 次均未成功，当日不再重试，明天继续",
+                FINALIZE_MAX_ATTEMPTS,
             )
             return Ok({})
 
@@ -1272,34 +2849,42 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
             if elapsed < FINALIZE_RETRY_SECONDS:
                 return Ok({})
 
-        # 真正执行一次结算
         sched["attempts"] = attempts + 1
         sched["last_attempt_ts"] = now
         _save()
         attempt_no = sched["attempts"]
 
         try:
-            finalized = await self._finalize_pending()
-            sched["succeeded"] = True
+            pack = await self._run_day_pack(yesterday)
+            diary_ok = self.store.has_diary(yesterday)
+            sched["succeeded"] = diary_ok
             _save()
             self.logger.info(
-                "finalize_tick 第 {}/{} 次尝试成功（{}:{}）：finalized={}, memo_tidy={}",
-                attempt_no, FINALIZE_MAX_ATTEMPTS,
-                FINALIZE_HOUR, (attempt_no - 1) * (FINALIZE_RETRY_SECONDS // 60),
-                finalized, tidy,
+                "finalize_tick 第 {}/{} 次：日包 {} → {}",
+                attempt_no, FINALIZE_MAX_ATTEMPTS, pack.get("status"), pack.get("tasks"),
             )
+            if diary_ok:
+                # 一天只报一次：标题、备忘录、卡片、日记都收好了。
+                self._xubai_health(
+                    "finalize:" + today,
+                    f"{yesterday} 的标题、备忘录、记忆卡和日记都收好了，随时问我要。",
+                )
         except Exception as exc:  # noqa: BLE001 - 失败只记日志，等下一拍重试
             self.logger.warning(
                 "finalize_tick 第 {}/{} 次尝试失败：{}",
                 attempt_no, FINALIZE_MAX_ATTEMPTS, exc,
             )
+            self._xubai_health(
+                "finalize_fail",
+                "日记还没写成……模型那边好像没回应，我晚点再试一次。",
+            )
         return Ok({})
 
     @timer_interval(id="memo_tick", seconds=1800, auto_start=True)
     async def memo_tick(self, **_):
-        """每 30 分钟抓一次宿主 recent.json 的 system 备忘录，只追加新增段。
+        """每 30 分钟检查一次当天备忘录：首条快照存【前情提要】，之后用对话生成【当天记录】。
 
-        后台静默执行：抓取结果只写进插件日志。
+        后台静默执行：抓取结果只写进插件日志（无模型时退回去重追加宿主快照的新句）。
         """
 
         if not self.cfg.memo_enabled:
@@ -1310,7 +2895,15 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
         return Ok({})
 
     async def _fetch_memo_once(self) -> dict:
-        """读宿主 system 备忘录，把新增段追加进当天备忘录。"""
+        """读宿主 system 备忘录：当天第一条存为「前情提要」，之后的记录按对话生成。
+
+        设计（2026-12-18 改）：
+        - 当天**第一次**抓到宿主备忘录 → 原样存为【前情提要】（之前发生过什么事），之后不再覆盖；
+        - 之后宿主快照里新出现的日常内容**不再直接追抄**：有模型时用当天的对话原话生成
+          「当天记录」条目（见 ``_generate_memo_from_turns``）；
+        - 没有模型或生成失败 → 走 ``memo.append_deduped`` 去重兜底，只追加快照里
+          真正新出现的句子，绝不会像旧版那样把同一段摘要反复堆进去。
+        """
 
         if self.store is None or self.user_data_root is None:
             return {"skipped": True, "reason": "not_ready"}
@@ -1319,13 +2912,116 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
             self.user_data_root,
             self.cfg.memory_store_character,
         )
+        day = local_day_key()
+        existing = memo_mod.read(self.store, day).strip()
+        if not existing:
+            if not text:
+                return {"skipped": True, "reason": "no_system_memo"}
+            result = memo_mod.write_preface(self.store, day, text)
+            # 前情提要覆盖到此刻为止：把当前轮次数记作游标，之后只总结这之后的新对话。
+            self._set_memo_turns_cursor(day, len(self._turns_for(day)))
+            return {"day": day, **result}
+
+        generated = await self._generate_memo_from_turns(day)
+        if generated is not None:
+            if generated.get("reason") == "no_new_turns":
+                return {"day": day, "added": False, "reason": "no_new_turns"}
+            if generated.get("generated"):
+                return {"day": day, "added": True, "section": "records", **generated}
+        # 没有模型 / 生成失败 / 还没写前情提要（旧格式）：去重兜底追加宿主快照的新句子
         if not text:
             return {"skipped": True, "reason": "no_system_memo"}
-        day = local_day_key()
-        result = memo_mod.append_new(
-            self.store, day, text, mode=self.cfg.memo_append_mode
-        )
+        result = memo_mod.append_deduped(self.store, day, text)
         return {"day": day, **result}
+
+    def _set_memo_turns_cursor(self, day: str, count: int) -> None:
+        """记录某天已经整理进备忘录的轮次数量（只保留最近 5 天）。"""
+
+        if self.store is None:
+            return
+        try:
+            state = self.store.load_state()
+            cursors = dict(state.get("memo_turns_cursor") or {})
+            cursors[day] = max(0, int(count))
+            keep_days = sorted(cursors)[-5:]
+            state["memo_turns_cursor"] = {key: cursors[key] for key in keep_days}
+            self.store.save_state(state)
+        except Exception as exc:  # noqa: BLE001 - 游标记不上最多下次重做，不影响对话
+            self._warn_throttled("保存备忘录游标失败：{}", exc)
+
+    async def _generate_memo_from_turns(self, day: str) -> dict | None:
+        """用当天**新增对话**生成「当天记录」条目；没模型/没新对话返回 None 或提示。
+
+        只在备忘录已经是新格式（有【前情提要】或【当天记录】标题）时工作——旧格式的
+        历史日期保持原样，交给「整理备忘录」去处理。
+        """
+
+        if self.store is None:
+            return None
+        memo_text = memo_mod.read(self.store, day)
+        if not memo_mod.has_sections(memo_text):
+            return None
+        if not self._memo_gen_lock.acquire(blocking=False):
+            return {"generated": 0, "reason": "busy"}
+        try:
+            self._refresh_llm()
+            if self.llm_endpoint is None:
+                return None
+            turns = self._turns_for(day)
+            state = self.store.load_state()
+            cursors = dict(state.get("memo_turns_cursor") or {})
+            cursor = max(0, int(cursors.get(day) or 0))
+            new_turns = turns[cursor:]
+            if not new_turns:
+                return {"generated": 0, "reason": "no_new_turns"}
+            _, records = memo_mod.split_sections(memo_text)
+            dialogue_parts: list[str] = []
+            total_chars = 0
+            for turn in new_turns:
+                stamp = time.strftime("%H:%M", time.localtime(turn.ts))
+                speaker = turn.display_speaker(
+                    master_name=self.cfg.master_name, catgirl_name=self.cfg.catgirl_name
+                )
+                text = reader_mod.clamp_text(turn.text, 300)
+                line = f"{stamp} {speaker}：{text}"
+                if total_chars + len(line) > 6000:
+                    break
+                dialogue_parts.append(line)
+                total_chars += len(line)
+            if not dialogue_parts:
+                return {"generated": 0, "reason": "no_new_turns"}
+            cleaned, reason, _ = await llm_mod.achat_completion_with_retry(
+                self.llm_endpoint,
+                tasks_mod.memo_dialogue_task(
+                    day, "\n".join(dialogue_parts), existing=records[-2000:]
+                ),
+                attempts=int(self.cfg.llm_retry_attempts or 3),
+                timeout=min(float(self.cfg.llm_timeout_seconds), 35.0),
+                temperature=0.3,
+                logger=self.logger,
+                retry_delay=1.0,
+            )
+            if not cleaned:
+                self.logger.warning("备忘录按对话生成失败：{}（{}）", day, reason)
+                return {"generated": 0, "reason": reason or "model_failed"}
+            entries = tasks_mod.parse_memo(cleaned)
+            appended = memo_mod.append_records(self.store, day, entries)
+            counted = len(dialogue_parts)
+            self._set_memo_turns_cursor(day, cursor + counted)
+            self.logger.info(
+                "[xubai] 备忘录按对话生成：{} 新增 {} 条，覆盖 {} 轮对话",
+                day, len(appended.get("lines") or []), counted,
+            )
+            return {
+                "generated": len(appended.get("lines") or []),
+                "turns": counted,
+                "added": bool(appended.get("added")),
+            }
+        except Exception as exc:  # noqa: BLE001 - 生成失败交给去重兜底
+            self.logger.warning("备忘录按对话生成异常：{}（{}）", day, exc)
+            return {"generated": 0, "reason": "exception"}
+        finally:
+            self._memo_gen_lock.release()
 
     @timer_interval(id="capsule_tick", seconds=3600, auto_start=True)
     async def capsule_tick(self, **_):
@@ -1336,12 +3032,18 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
         return Ok(result)
 
     def _maybe_nudge_diary(self) -> str:
-        """三天没写日记时，让叙白轻轻提醒一次；每天最多一次，不触发她说话。"""
+        """三天没写日记时，让叙白轻轻提醒一次；每天最多一次，不触发她说话。
+
+        默认关闭（``cat_diary_nudge_enabled = false``）：日记写不写由她自己决定，
+        不再由插件按「断更天数」催稿。
+        """
 
         if self.store is None:
             return "not_ready"
         if not getattr(self.cfg, "cat_diary_enabled", False):
             return "disabled"
+        if not getattr(self.cfg, "cat_diary_nudge_enabled", False):
+            return "nudge_disabled"
         today = local_day_key()
         if self._diary_nudge_day == today:
             return "already"
@@ -1357,8 +3059,10 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
             if gap < 3:
                 return "recent"
         self._diary_nudge_day = today
-        self._push_to_catgirl(
-            "【叙白】主人，已经好几天没在日记里见到你了。今天想记一句吗？说「记进日记」就行。"
+        self._xubai_say(
+            f"{self.cfg.master_name}，已经好几天没在日记里见到你了。今天想记一句吗？说「记进日记」就行。",
+            level="whisper",
+            kind="nudge",
         )
         return "nudged"
 
@@ -1406,11 +3110,11 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
                     f"解锁日 {item['unlock_day']}：{excerpt}（id={item['id']}）"
                 )
             message = (
-                f"【叙白】主人，有 {len(batch)} 枚胶囊到期可以开了：\n"
+                f"{self.cfg.master_name}，有 {len(batch)} 枚胶囊到期可以开了：\n"
                 + "\n".join(lines)
                 + "\n想读完整内容就调用 chronicle（action=read_capsule，date=解锁日）。"
             )
-            if not self._push_to_catgirl(message):
+            if not self._xubai_say(message, level="whisper", kind="capsule"):
                 return {"notified": 0, "due": len(items)}
 
             merged = list(notified)
@@ -1479,20 +3183,33 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
     async def _tidy_memo_content(
         self, day: str, memo_text: str
     ) -> tuple[str | None, str, int]:
-        """调用模型整理备忘录正文。
+        """调用模型整理备忘录正文，顺带要章节标题与记忆卡。
 
-        返回 ``(整理后的文本或 None, 错误码, 尝试次数)``；错误码为空表示成功。
+        返回 ``(整理后的文本或 None, 错误码, 尝试次数, 分段结果)``；错误码为空表示成功。
+        模型只给了备忘录（没有分段标记）时，``分段结果`` 里只有备忘录，行为与旧版一致。
         """
 
+        daily_min = max(0, int(getattr(self.cfg, "cards_daily_min", 1) or 1))
+        daily_max = max(1, int(getattr(self.cfg, "cards_daily_max", 2) or 2))
+        if daily_max < daily_min:
+            daily_max = daily_min
+        # 新格式备忘录：【前情提要】原样不动，只把「当天记录」交给模型整理
+        preface, records = memo_mod.split_sections(memo_text)
+        target = records if (preface and records) else memo_text
         prompt = (
-            f"请整理下面这份 {day} 的备忘录。\n"
-            "要求：\n"
-            "1. 合并内容重复或语义相同的条目，只保留信息最完整的一条；\n"
-            "2. 去掉口头禅、语气词和啰嗦重复的表达，让每句话通顺自然；\n"
-            "3. 保留所有有效信息和事实，不要编造，也不要添加原文没有的内容；\n"
-            "4. 用简洁的中文陈述句，按主题或时间顺序排列，每条单独一行并以「- 」开头；\n"
-            "5. 只输出整理后的备忘录正文，不要输出解释、标题或总结。\n\n"
-            f"原始备忘录：\n{memo_text}"
+            f"下面是 {day} 的备忘录。请输出三段内容，用【】标记分段，不要输出其他解释。\n"
+            "第一段【备忘录】：合并内容重复或语义相同的条目，只保留信息最完整的一条；"
+            "去掉口头禅、语气词和啰嗦表达；保留所有有效信息和事实，不要编造；"
+            "每条单独一行并以「- 」开头。\n"
+            "第二段【章节标题】：一行、8~16 字，能看出那天最特别的事；"
+            "不要用「整理」「总结」「本文」这类词。\n"
+            f"第三段【记忆卡】：{daily_min}~{daily_max} 张（最多 {daily_max} 张，只挑这一天里"
+            "最值得单独记住的事，不要为了凑数硬写），每张以「- 标题：」开头，后面跟四行"
+            "（时间 / 地点 / 发生了什么 / 标签）；标题 4~20 字且要带区分信息；"
+            "地点只写备忘录里明确出现的地点，没有就留空，不要编造；"
+            "发生了什么 60~150 字，写清何时、何地、发生了什么、结果如何，不抒情、不加比喻；"
+            "标签 1~3 个短词。没有值得单独记住的事就整段不输出。\n\n"
+            f"原始备忘录：\n{target}"
         )
         # 单次 35s，默认最多 3 次（加退避约 108s），仍小于入口的 120s 超时预算
         cleaned, reason, attempts_used = await llm_mod.achat_completion_with_retry(
@@ -1505,17 +3222,47 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
             retry_delay=1.0,
         )
         if not cleaned:
-            return None, reason or "model_failed", attempts_used
+            return None, reason or "model_failed", attempts_used, {}
         cleaned = cleaned.strip()
         if cleaned.startswith("```"):
             cleaned = re.sub(r"^```[a-zA-Z]*\s*", "", cleaned)
             cleaned = re.sub(r"\s*```$", "", cleaned).strip()
         if not cleaned:
-            return None, "empty", attempts_used
-        if _text_overlap(memo_text, cleaned) < 0.5:
+            return None, "empty", attempts_used, {}
+        sections = memories_mod.parse_sections(cleaned)
+        memo_out = str(sections.get("memo") or "").strip()
+        if not memo_out:
+            return None, "empty", attempts_used, {}
+        if _text_overlap(target, memo_out) < 0.5:
             self.logger.warning("整理结果与原备忘录差异过大，已放弃写回：{}", day)
-            return None, "too_different", attempts_used
-        return cleaned, "", attempts_used
+            return None, "too_different", attempts_used, {}
+        if preface:
+            # 【前情提要】是当天第一条快照，整理只动「当天记录」，前情提要原样保留。
+            memo_out = memo_mod.compose(preface, memo_out)
+        return memo_out, "", attempts_used, sections
+
+    def _save_memory_cards(
+        self, day: str, sections: dict, memo_text: str, *, max_cards: int = 3
+    ) -> int:
+        """把模型给的记忆卡落进 JSONL；不合格的卡在 memories 里已被过滤。"""
+
+        if not sections or not sections.get("cards"):
+            return 0
+        path = memories_mod.path_for(self.data_root)
+        data = memories_mod.load(path)
+        cards = memories_mod.cards_from_sections(
+            day,
+            sections,
+            memo=memo_text,
+            source_kind="chapter",
+            existing=data["cards"],
+            max_cards=max(1, int(max_cards or 3)),
+        )
+        for card in cards:
+            memories_mod.save_card(path, card)
+        if sections.get("title"):
+            memories_mod.save_title_suggestion(path, day, sections["title"])
+        return len(cards)
 
     async def _auto_tidy_memo(self) -> dict:
         """过 0 点后自动整理「昨天」的备忘录；不向聊天发送任何提示。
@@ -1543,7 +3290,7 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
             self._refresh_llm()
             if self.llm_endpoint is None:
                 return {"status": "skipped", "date": day, "reason": "no_llm"}
-            cleaned, error, attempts_used = await self._tidy_memo_content(day, memo_text)
+            cleaned, error, attempts_used, sections = await self._tidy_memo_content(day, memo_text)
             if not cleaned:
                 self.logger.warning("自动整理昨日备忘录失败：{}（{}）", day, error)
                 self._mark_tidy_failure(day, state)
@@ -1554,6 +3301,16 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
                     "attempts": attempts_used,
                 }
             memo_mod.write(self.store, day, cleaned)
+            cards = 0
+            try:
+                cards = self._save_memory_cards(
+                    day,
+                    sections,
+                    cleaned,
+                    max_cards=int(getattr(self.cfg, "cards_daily_max", 2) or 2),
+                )
+            except Exception as exc:  # noqa: BLE001 - 卡片失败不影响备忘录整理
+                self.logger.warning("写入记忆卡失败：{}（{}）", day, exc)
             tidied_at = time.strftime("%Y-%m-%d %H:%M")
             memo_mod.write_tidy_mark(self.store, day, tidied_at)
             state["auto_tidy_days"] = (auto_days + [day])[-30:]
@@ -1561,13 +3318,18 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
                 state["auto_tidy_fail"].pop(day, None)
             self.store.save_state(state)
             self.logger.info(
-                "昨日备忘录已自动整理：{}（{} → {} 字）", day, len(memo_text), len(cleaned)
+                "昨日备忘录已自动整理：{}（{} → {} 字，记忆卡 {} 张）",
+                day,
+                len(memo_text),
+                len(cleaned),
+                cards,
             )
             return {
                 "status": "tidied",
                 "date": day,
                 "before_chars": len(memo_text),
                 "after_chars": len(cleaned),
+                "cards": cards,
             }
         except Exception as exc:  # noqa: BLE001 - 自动整理失败不影响日记结算
             self.logger.warning("自动整理昨日备忘录异常：{}", exc)
@@ -1695,41 +3457,84 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
     # ── 拾光 · 对话目录悬浮窗 ────────────────────────────────────────
 
     def _catalog_open(self, initial_query: str = "") -> tuple[bool, str]:
-        """按需启动 Tk 悬浮窗；未开启配置时不会导入 tkinter。"""
+        """按需启动拾光悬浮窗（交给公共的 neko_window_host 宿主进程去画）。
+
+        插件 worker 的 tkinter 是残缺的（缺 tkinter.font / Tcl 脚本库），
+        所以窗口不能在本进程里建；这里只负责把数据接口暴露出去。
+        """
 
         if not self.cfg.catalog_enabled:
             return False, "catalog_disabled"
-        started = time.time()
-        try:
-            from .chronicle.catalog_window import CatalogWindow
-        except Exception as exc:  # noqa: BLE001 - 宿主没有 Tk 运行时
-            self._warn_throttled("拾光无法加载 Tk：{}", exc)
-            return False, f"tk_import_failed: {exc}"
-        elapsed = time.time() - started
-        if elapsed > 1.0:
-            # 冻结宿主里首次加载 tkinter 可能很慢，超时排查时先看这一行。
-            self.logger.info("拾光模块加载耗时 {:.2f}s", elapsed)
         with self._catalog_lock:
-            window = self._catalog_window
-            if window is None or not window.is_alive():
-                window = CatalogWindow(self)
-                self._catalog_window = window
-                if not window.open(initial_query):
-                    reason = window.last_error or "tk_unavailable"
-                    self.logger.warning("拾光窗口启动失败：{}", reason)
-                    self._catalog_window = None
-                    return False, reason
-            else:
-                window.focus(initial_query)
-        return True, ""
+            host = self._catalog_host
+            if host is not None and host.is_alive():
+                if initial_query:
+                    host.send({"cmd": "show", "query": str(initial_query)})
+                return True, ""
+            if host is not None:
+                try:
+                    host.stop()
+                except Exception:  # noqa: BLE001 - 旧宿主收尾失败不影响重启
+                    pass
+            host = self._build_catalog_host()
+            self._catalog_host = host
+            started = host.start()
+            if not started:
+                reason = host.last_error or "window_host_failed"
+                self._catalog_host = None
+                self._warn_throttled("拾光窗口启动失败：{}", reason)
+                return False, reason
+            if initial_query:
+                host.send({"cmd": "show", "query": str(initial_query)})
+            return True, ""
+
+    def _build_catalog_host(self):
+        """构造公共宿主：优先用插件自带的 vendor 副本，开发期再退到 shared。"""
+
+        from dataclasses import asdict
+        from pathlib import Path
+
+        plugin_dir = Path(__file__).resolve().parent
+        WindowHost, pkg_root = _load_window_host(plugin_dir)
+        self.logger.info("拾光宿主公共包：{}", pkg_root)
+
+        try:
+            cfg_payload = asdict(self.cfg)
+        except Exception:  # noqa: BLE001 - 配置不是 dataclass 时退回 __dict__
+            cfg_payload = dict(getattr(self.cfg, "__dict__", {}) or {})
+        store_root = ""
+        try:
+            store_root = str(self.store.root) if self.store is not None else ""
+        except Exception:  # noqa: BLE001
+            store_root = ""
+
+        return WindowHost(
+            plugin_id=PLUGIN_ID,
+            plugin_dir=plugin_dir,
+            app_module="window_host_app",
+            handlers={
+                "catalog_search": self.catalog_search,
+                "catalog_day": self.catalog_day,
+                "catalog_days": self.catalog_days,
+                "catalog_get_history": self.catalog_get_history,
+                "catalog_send_text": self.catalog_send_text,
+            },
+            fields={
+                "cfg": cfg_payload,
+                "store": {"root": store_root},
+            },
+            logger=self.logger,
+            log_path=plugin_dir / "window_host.log",
+            python_hint=_WINDOW_PYTHON_HINT,
+        )
 
     def _close_catalog_window(self) -> None:
         with self._catalog_lock:
-            window = self._catalog_window
-            self._catalog_window = None
-        if window is not None:
+            host = self._catalog_host
+            self._catalog_host = None
+        if host is not None:
             try:
-                window.close(timeout=1.5)
+                host.stop()
             except Exception as exc:  # noqa: BLE001 - 关闭失败不影响插件
                 self._warn_throttled("关闭拾光窗口失败：{}", exc)
 
@@ -1759,7 +3564,7 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
             return
         self._catalog_notice_at = now
         try:
-            self.push_message(
+            self._push_message_compat(
                 source=PLUGIN_ID,
                 visibility=["chat"],
                 ai_behavior="read",
@@ -1771,12 +3576,41 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
             self._warn_throttled("拾光提示发送失败：{}", exc)
 
     def _open_catalog_async(self, query: str) -> None:
-        """后台打开窗口；失败时把原因递回聊天，避免主人以为没反应。"""
+        """后台打开窗口；失败时退回「文本拾光」，主人和猫娘都不至于干等。"""
 
         opened, reason = self._catalog_open(query)
         if opened:
             return
-        self._catalog_notice(f"拾光窗口没能打开（{_catalog_reason_text(reason)}）。")
+        self._catalog_text_fallback(query)
+        self._catalog_notice(f"拾光窗口没能打开（{_catalog_reason_text(reason)}），先按文字翻了一遍。")
+
+    def _catalog_text_fallback(self, query: str) -> None:
+        """没有 Tk 时的拾光：叙白自己把命中的几段翻出来递给她。"""
+
+        keyword = str(query or "").strip()
+        if not keyword or self.store is None:
+            return
+        try:
+            payload = self._search_chat_payload(
+                keyword, 6, self.cfg.search_default_days, 2, True
+            )
+        except Exception as exc:  # noqa: BLE001 - 兜底失败不打扰对话
+            self._warn_throttled("拾光文本兜底失败：{}", exc)
+            return
+        hits = payload.get("results") or []
+        if not hits:
+            self._xubai_say(self._xubai_empty(), level="whisper", kind="empty")
+            return
+        lines = [
+            f"- {hit.get('date', '')} 第 {hit.get('index', '')} 条 {hit.get('speaker', '')}："
+            f"{str(hit.get('text') or hit.get('snippet') or '')[:40]}"
+            for hit in hits[:3]
+        ]
+        self._xubai_say(
+            f"窗口没打开，我先按文字翻了「{keyword}」，找到 {len(hits)} 条：\n" + "\n".join(lines),
+            level="whisper",
+            kind="fuzzy",
+        )
 
     def _open_catalog_soon(self) -> None:
         """配置页刚把拾光打开时，后台拉起窗口，不阻塞保存请求。
@@ -2049,7 +3883,7 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
         if not body:
             return {"ok": False, "message": "没有可送入的内容"}
         try:
-            receipt = self.push_message(
+            receipt = self._push_message_compat(
                 source=PLUGIN_ID,
                 visibility=["chat"],
                 ai_behavior="respond" if respond else "read",
@@ -2121,26 +3955,8 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
 
     @llm_tool(
         name="chronicle",
-        description="叙白：记录精灵。说到它、翻第N条、记日记/胶囊时调用，别只在嘴上问。",
-        parameters={
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": [
-                        "read_diary",
-                        "write_diary",
-                        "write_capsule",
-                        "read_capsule",
-                        "get_turn",
-                    ],
-                },
-                "date": {"type": "string"},
-                "index": {"type": "integer"},
-                "text": {"type": "string"},
-            },
-            "required": ["action"],
-        },
+        description=chronicle_tool_description(),
+        parameters=CHRONICLE_TOOL_PARAMS,
     )
     async def tool_chronicle(
         self, *, action: str = "", date: str = "", text: str = "", index: int = 0
@@ -2148,7 +3964,10 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
         """唯一的 LLM 工具：记录这次调用，再按 action 分发。"""
         started = time.perf_counter()
         act = str(action or "").strip().lower()
-        args = {"action": act, "date": date, "index": index, "text": text}
+        args: dict[str, Any] = {"action": act, "date": date, "index": index}
+        # 查找类动作把查询词留一段摘要，方便回看「当时在找什么」；写日记/胶囊的正文仍不落盘。
+        if text and act in ("look", "memory_card"):
+            args["query"] = text
         token = _AUDIT_CTX.set({"source": "llm", "action": act})
         try:
             result = await self._run_chronicle_action(act, date, text, index)
@@ -2165,6 +3984,11 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
         finally:
             _AUDIT_CTX.reset(token)
         failed = isinstance(result, dict) and bool(result.get("is_error"))
+        if not failed:
+            try:
+                self._note_l1_delivery(act, date, text, index, result)
+            except Exception:  # noqa: BLE001 - 判重登记失败不影响工具结果
+                pass
         self._record_tool_call(
             entry=act or "unknown",
             source="llm",
@@ -2172,19 +3996,45 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
             started=started,
             args=args,
             error=str(result.get("error", "")) if failed else "",
+            result=result,
         )
         return result
+
+    #: 1 档（叙白模式）下仍允许猫娘自己调的动作：
+    #: 写日记、封胶囊是她自己的表达；其余读类/拿照片动作全归叙白直出，工具里直接拒绝。
+    CATGIRL_OWN_ACTIONS = ("write_diary", "write_capsule")
 
     async def _run_chronicle_action(
         self, act: str, date: str, text: str, index: int
     ) -> dict:
+        if self._spirit_tier() == 1 and act not in self.CATGIRL_OWN_ACTIONS:
+            return {
+                "spoken": (
+                    f"这件事由{self._spirit_name()}自己开口（当前是一档），"
+                    f"你不用调用本工具，照常和{self.cfg.master_name}聊就行。"
+                ),
+                "delegated_to_spirit": True,
+                "found": False,
+            }
+        if act == "look":
+            return await self.tool_look(text=text, date=date)
         if act == "read_diary":
             return await self.tool_read_diary(date=date)
         if act == "write_diary":
             return await self.tool_cat_write_diary(text=text, date=date)
         if act == "write_capsule":
             return await self.tool_write_capsule(text=text, unlock_date=date)
+        if act == "memory_card":
+            return await self.tool_memory_card(text=text, index=index)
+        if act == "send_image":
+            return await self.tool_send_image(date=date, index=index)
         if act == "read_capsule":
+            # 带了 index 说明主人要的是「第 N 条原文」，胶囊没有序号，直接转成取原文。
+            if index:
+                payload = await self.tool_get_turn(index=index, date=date)
+                if isinstance(payload, dict) and not payload.get("is_error"):
+                    payload.setdefault("note", "这是对话原文的第 N 条（胶囊没有序号）")
+                return payload
             # 不带日期 = 列出全部胶囊；带日期 = 打开那天到期的胶囊
             if not str(date or "").strip():
                 return await self.tool_list_capsules()
@@ -2199,40 +4049,432 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
             return await self.tool_get_turn(index=index, date=date)
         return {
             "output": {
-                "reason": "action 只能是 read_diary/write_diary/write_capsule/read_capsule/get_turn"
+                "reason": (
+                    "action 只能是 look/read_diary/write_diary/write_capsule/"
+                    "read_capsule/get_turn/memory_card"
+                )
             },
             "is_error": True,
             "error": "BAD_ACTION",
         }
+
+    # ── 记忆卡：序号 / 名称模糊调用 ──────────────────────────────────
+
+    def _load_memory_cards(self) -> list[dict]:
+        if self.data_root is None:
+            return []
+        return list(memories_mod.load(memories_mod.path_for(self.data_root)).get("cards") or [])
+
+    async def tool_send_image(self, *, date: str = "", index: int = 0) -> dict:
+        """L1 工具动作：把某天第 index 张照片发到聊天里给主人看。"""
+
+        if self.store is None:
+            return {"output": {"reason": "插件尚未初始化完成"}, "is_error": True, "error": "NOT_READY"}
+        day = self._normalize_day(date) or local_day_key()
+        items = self._image_items(day)
+        pos = int(index or 0) or 1
+        if not items or pos < 1 or pos > len(items):
+            spoken = f"{day} 那天没存照片呢。" if not items else (
+                f"{day} 一共只有 {len(items)} 张照片，没有第 {pos} 张。"
+            )
+            return {"spoken": spoken, "found": False, "day": day, "date": day,
+                    "index": pos, "total": len(items)}
+        item = items[pos - 1]
+        path = self._image_file(day, str(item.get("filename") or ""))
+        if path is None:
+            return {"spoken": self._xubai_empty(), "found": False, "day": day, "date": day,
+                    "index": pos, "total": len(items)}
+        if self._l0_was_delivered("photo", day, pos) or self._l1_was_delivered(f"photo:{day}:{pos}"):
+            return {
+                "spoken": f"{day} 的第 {pos} 张照片已经在聊天里了。",
+                "found": True,
+                "already_given": True,
+                "day": day,
+                "date": day,
+                "index": pos,
+                "total": len(items),
+            }
+        note = str(item.get("memory") or "")
+        sent = self._emit_photo(day, pos, len(items), path, note=note, speak=False)
+        return {
+            "spoken": f"{day} 的第 {pos} 张照片已经发到聊天里了（共 {len(items)} 张）。",
+            "found": True,
+            "day": day,
+            "date": day,
+            "index": pos,
+            "total": len(items),
+            "filename": str(item.get("filename") or ""),
+            "image_sent": sent,
+        }
+
+    async def tool_memory_card(self, *, text: str = "", index: int = 0) -> dict:
+        """按序号或名称（模糊）翻出一张记忆卡，用可以直接念的 spoken 交回。"""
+
+        if self.store is None:
+            return {"output": {"reason": "插件尚未初始化完成"}, "is_error": True, "error": "NOT_READY"}
+        query = str(text or "").strip()
+        if index:
+            query = str(int(index))
+        if not query:
+            return {
+                "output": {"reason": "index（记忆卡序号）或 text（记忆卡名称/关键词）至少填一个"},
+                "is_error": True,
+                "error": "EMPTY_QUERY",
+            }
+        try:
+            cards = await asyncio.to_thread(self._load_memory_cards)
+            resolved = memories_mod.resolve_card(cards, query)
+        except Exception as exc:  # noqa: BLE001 - 翻不到就说一声，不把异常丢给宿主
+            self._warn_throttled("记忆卡读取失败：{}", exc)
+            return {"spoken": self._xubai_empty(), "found": False, "query": query}
+        card = resolved.get("card")
+        if card is None:
+            others = [
+                {"seq": item.get("seq"), "title": item.get("title")}
+                for item in (resolved.get("matches") or [])[:3]
+            ]
+            payload = {"spoken": self._xubai_empty(), "found": False, "query": query}
+            if others:
+                payload["candidates"] = others
+            return payload
+        card_key = f"card:{card.get('seq')}"
+        rec = self._spirit_answer_for(card_key)
+        if rec:
+            # 本轮叙白已经可见回答过：把叙白原话再交回给她，免得她空口说「已经给过」。
+            return {
+                "spoken": rec.get("spoken")
+                or f"第 {card.get('seq')} 张记忆卡这一轮已经给过了，直接念就行。",
+                "found": True,
+                "already_given": True,
+                "seq": card.get("seq"),
+                "title": card.get("title", ""),
+            }
+        if self._llm_turn_already_served(card_key):
+            return {
+                "spoken": f"第 {card.get('seq')} 张记忆卡这一轮已经给过了，直接念就行。",
+                "found": True,
+                "already_given": True,
+                "seq": card.get("seq"),
+                "title": card.get("title", ""),
+            }
+        self._mark_llm_turn_served(card_key)
+        payload = {
+            "spoken": f"{self.cfg.master_name}叫的是这张记忆卡：\n" + memories_mod.format_card(card),
+            "found": True,
+            "seq": card.get("seq"),
+            "title": card.get("title", ""),
+            "card": {key: value for key, value in card.items() if key != "seq"},
+        }
+        return payload
+
+    def _look_memory_cards(self, query: str) -> dict:
+        """「找找记忆卡里写油菜花的那张」：按名称模糊翻卡。"""
+
+        keyword = self._strip_look_noise(
+            query, ("记忆卡", "卡片", "找找", "找", "搜一下", "搜搜", "查一下", "翻翻", "翻一下", "有没有")
+        )
+        if not keyword:
+            cards = self._load_memory_cards()
+            active = [card for card in cards if not card.get("archived")]
+            if not active:
+                return {"spoken": self._xubai_empty(), "found": False}
+            lines = [f"#{card.get('seq')} {card.get('title', '')}" for card in active[:5]]
+            return {
+                "spoken": f"现在一共有 {len(active)} 张记忆卡：\n" + "\n".join(lines),
+                "found": True,
+                "total": len(active),
+                "cards": [{"seq": card.get("seq"), "title": card.get("title")} for card in active[:5]],
+            }
+        try:
+            resolved = memories_mod.resolve_card(self._load_memory_cards(), keyword)
+        except Exception as exc:  # noqa: BLE001
+            self._warn_throttled("记忆卡读取失败：{}", exc)
+            return {"spoken": self._xubai_empty(), "found": False}
+        card = resolved.get("card")
+        if card is None:
+            return {
+                "spoken": self._xubai_empty(),
+                "found": False,
+                "keyword": keyword,
+                "candidates": [
+                    {"seq": item.get("seq"), "title": item.get("title")}
+                    for item in (resolved.get("matches") or [])[:3]
+                ],
+            }
+        return {
+            "spoken": f"翻到这张记忆卡：\n{memories_mod.format_card(card)}",
+            "found": True,
+            "keyword": keyword,
+            "seq": card.get("seq"),
+            "title": card.get("title"),
+        }
+
+    # ── 叙白 · 帮她找（不在常驻工具里加描述，一个 action 兜住全部检索） ──
+
+    async def tool_look(self, *, text: str = "", date: str = "") -> dict:
+        """把主人在找的那句话拆成一次内部检索，用一句 spoken 交回去。"""
+
+        query = str(text or "").strip()
+        if not query:
+            return {
+                "output": {"reason": "text 填要找的那句话"},
+                "is_error": True,
+                "error": "EMPTY_TEXT",
+            }
+        if self.store is None:
+            return {"output": {"reason": "插件尚未初始化完成"}, "is_error": True, "error": "NOT_READY"}
+        day = self._normalize_day(date)
+        if day:
+            day = self._day_with_data(day)
+        try:
+            return await self._look_route(query, day)
+        except Exception as exc:  # noqa: BLE001 - 找不到就说找不到，不把异常丢给宿主
+            self._warn_throttled("{}检索失败：{}", self._spirit_name(), exc)
+            return {"spoken": self._xubai_empty(), "found": False, "query": query}
+
+    async def _look_route(self, query: str, day: str) -> dict:
+        # 「忙不忙」这类短问句才是问我自己；长句里的「累」多半是在找原话。
+        if len(query) <= 16 and any(word in query for word in ("忙", "被叫", "几次", "多少次")):
+            return self._look_audit()
+        if any(word in query for word in ("胶囊", "时光信")):
+            return self._look_capsule()
+        if any(word in query for word in ("记忆卡", "卡片")):
+            return self._look_memory_cards(query)
+        if any(word in query for word in ("照片", "图片", "相册")):
+            return self._look_images(day)
+        if any(word in query for word in ("章节", "小说")):
+            return self._look_chapter(day)
+        if any(word in query for word in ("统计", "写了多少", "多少篇")):
+            return await self._look_diary_stats()
+        if any(word in query for word in ("去年", "以前", "从前", "回顾")):
+            return await self._look_throwback(day)
+        if any(word in query for word in ("日记", "记得", "回忆")):
+            return await self._look_diary(query, day)
+        if any(word in query for word in ("最近", "刚才", "刚刚")):
+            return await self._look_recent(day)
+        return await self._look_search(query, day)
+
+    def _look_audit(self) -> dict:
+        """彩蛋：今天被叫了多少次。"""
+
+        count = 0
+        ok_count = 0
+        try:
+            path = Path(self.data_root or "") / "tool_calls" / f"{local_day_key()}.jsonl"
+            if path.is_file():
+                for line in path.read_text(encoding="utf-8").splitlines():
+                    if not line.strip():
+                        continue
+                    count += 1
+                    try:
+                        if json.loads(line).get("ok"):
+                            ok_count += 1
+                    except Exception:  # noqa: BLE001 - 坏行不计
+                        continue
+        except Exception as exc:  # noqa: BLE001
+            self._warn_throttled("读工具调用记录失败：{}", exc)
+        if not count:
+            return {"spoken": "今天还没人叫我呢，我一直在这儿", "count": 0}
+        return {
+            "spoken": f"今天被叫了 {count} 次，其中 {ok_count} 次顺顺当当",
+            "count": count,
+            "ok": ok_count,
+        }
+
+    def _look_capsule(self) -> dict:
+        today = local_day_key()
+        items = capsule_mod.list_all(
+            self.store, today=today, include_text=False, include_locked=True
+        )
+        if not items:
+            return {"spoken": self._xubai_empty(), "found": False}
+        lines = []
+        for item in items[:5]:
+            state = "还没到期" if item["locked"] else "可以开了"
+            lines.append(
+                f"- {item['author_name']} 封的，{item['unlock_day']} 解锁（{state}）"
+            )
+        return {
+            "spoken": f"一共 {len(items)} 枚胶囊：\n" + "\n".join(lines),
+            "found": True,
+            "total": len(items),
+        }
+
+    def _look_images(self, day: str) -> dict:
+        target = day or local_day_key()
+        items = self._image_items(target, limit=20)
+        if not items:
+            return {"spoken": self._xubai_empty(), "found": False, "date": target}
+        names = []
+        for item in items[:3]:
+            memory = str(item.get("memory") or item.get("filename") or "一张图")
+            names.append(f"第{item.get('index') or 1}张：{memory[:40]}")
+        return {
+            "spoken": f"{target} 有 {len(items)} 张图：\n" + "\n".join(f"- {name}" for name in names),
+            "found": True,
+            "date": target,
+            "count": len(items),
+        }
+
+    def _look_chapter(self, day: str) -> dict:
+        target = day or local_day_key()
+        body = self._chapter_text(target)
+        if not body.strip() and not day:
+            # 今天还没生成章节时，退回最近有记录的那一天
+            latest = self.store.list_raw_days()
+            if latest:
+                target = latest[-1]
+                body = self._chapter_text(target)
+        if not body.strip():
+            return {"spoken": self._xubai_empty(), "found": False, "date": target}
+        excerpt = " ".join(body.split())[:200]
+        return {
+            "spoken": f"{target} 这一章我抄好了：\n{excerpt}…",
+            "found": True,
+            "date": target,
+            "chars": len(body),
+        }
+
+    async def _look_diary_stats(self) -> dict:
+        stats = self.store.cat_diary_stats(days=30)
+        return {
+            "spoken": f"最近 30 天你写了 {stats.get('entries', 0)} 篇日记、"
+            f"分布在 {stats.get('diary_days', 0)} 天里",
+            "found": True,
+            "stats": stats,
+        }
+
+    async def _look_throwback(self, day: str) -> dict:
+        items = await asyncio.to_thread(
+            self.store.cat_diary_throwback, day=day or local_day_key(), years=0
+        )
+        if not self.cfg.cat_diary_private_readable:
+            items = self.store.visible_entries(items, include_private=False)
+        if not items:
+            return {"spoken": self._xubai_empty(), "found": False}
+        first = items[0]
+        return {
+            "spoken": f"往年的这一天你写过 {len(items)} 篇，最近的一篇是 {first.get('date', '')}：\n"
+            + str(first.get("text") or "")[:200],
+            "found": True,
+            "count": len(items),
+        }
+
+    async def _look_diary(self, query: str, day: str) -> dict:
+        keyword = self._strip_look_noise(query, ("日记", "记得", "回忆", "找找", "找", "搜一下", "查一下", "翻翻"))
+        if not keyword:
+            value, _ = self._value_of(await self.tool_read_diary(date=day or ""))
+            if not value:
+                return {"spoken": self._xubai_empty(), "found": False}
+            return {
+                "spoken": f"我念给你听（{value.get('date') or local_day_key()}）：\n"
+                + str(value.get("content") or "")[:200],
+                "found": True,
+            }
+        result = await self.tool_search_diary(keyword=keyword, limit=3)
+        hits = result.get("results") or []
+        if not hits:
+            return {"spoken": self._xubai_empty(), "found": False, "keyword": keyword}
+        lines = [
+            f"- {hit.get('date', '')}：{str(hit.get('text') or '')[:60]}" for hit in hits[:3]
+        ]
+        return {
+            "spoken": f"翻到 {len(hits)} 篇提到「{keyword}」的日记：\n" + "\n".join(lines),
+            "found": True,
+            "keyword": keyword,
+            "count": len(hits),
+        }
+
+    async def _look_recent(self, day: str) -> dict:
+        value, _ = self._value_of(await self.entry_recent(count=5, date=day or ""))
+        rows = (value or {}).get("items") or []
+        if not rows:
+            return {"spoken": self._xubai_empty(), "found": False}
+        lines = [
+            f"- {row.get('time', '')} {row.get('speaker', '')}：{str(row.get('text') or '')[:40]}"
+            for row in rows[-3:]
+        ]
+        return {
+            "spoken": f"最近 {(value or {}).get('total', len(rows))} 条里，最后几句是：\n"
+            + "\n".join(lines),
+            "found": True,
+        }
+
+    async def _look_search(self, query: str, day: str) -> dict:
+        keyword = self._strip_look_noise(query, ("找找", "帮我找", "搜一下", "搜搜", "查一下", "翻翻", "翻一下", "有没有", "记录", "找"))
+        if not keyword:
+            keyword = query[:20]
+        payload = await asyncio.to_thread(
+            self._search_chat_payload,
+            keyword,
+            8,
+            self.cfg.search_default_days,
+            2,
+            True,
+        )
+        hits = payload.get("results") or []
+        if not hits:
+            return {"spoken": self._xubai_empty(), "found": False, "keyword": keyword}
+        lines = [
+            f"- {hit.get('date', '')} 第 {hit.get('index', '')} 条 {hit.get('speaker', '')}："
+            f"{str(hit.get('text') or hit.get('snippet') or '')[:40]}"
+            for hit in hits[:3]
+        ]
+        return {
+            "spoken": f"「{keyword}」翻到 {len(hits)} 条：\n" + "\n".join(lines),
+            "found": True,
+            "keyword": keyword,
+            "count": len(hits),
+        }
+
+    @staticmethod
+    def _strip_look_noise(text: str, words: tuple[str, ...]) -> str:
+        """从主人口语里剥掉"找找/日记"这类词，剩下的当检索关键词。"""
+
+        result = str(text or "")
+        for word in sorted(words, key=len, reverse=True):
+            result = result.replace(word, " ")
+        for junk in ("帮我", "一下", "那个", "那个呀", "吗", "呢", "吧", "呀", "的", "了", "我", "你"):
+            result = result.replace(junk, " ")
+        return " ".join(result.split())[:20]
 
     async def tool_read_diary(self, *, date: str = "") -> dict:
         if self.store is None:
             return {"output": {"reason": "插件尚未初始化完成"}, "is_error": True, "error": "NOT_READY"}
         day = self._normalize_day(date) or local_day_key()
         text = self.store.read_cat_diary(day)
-        if not text:
+        entries = self.store.cat_diary_entries(day)
+        body = "\n\n".join(
+            str(entry.get("text") or "").strip()
+            for entry in entries
+            if str(entry.get("text") or "").strip()
+        )
+        if not text or not body:
             return {
                 "output": {"date": day, "reason": "这一天还没有猫娘的日记"},
                 "is_error": True,
                 "error": "NO_DIARY",
             }
-        return {"date": day, "kind": "cat_diary", "content": text[:4000]}
+        # 只给日记正文：标题、时间/心情/标签这些元信息不传给猫娘
+        return {"date": day, "kind": "cat_diary", "content": body[:4000]}
 
     async def tool_love_diary(self, *, date: str = "") -> dict:
         if self.store is None:
             return {"output": {"reason": "插件尚未初始化完成"}, "is_error": True, "error": "NOT_READY"}
         day = self._normalize_day(date) or local_day_key()
         text = self.store.read_diary(day)
-        if not text:
+        body = diary_body(text or "")
+        if not text or not body:
             return {
                 "output": {"date": day, "reason": "这一天的每日日记还没有生成"},
                 "is_error": True,
                 "error": "NO_DIARY",
             }
+        # 只给日记正文：标题、心情/关键词、生成声明、统计表都不传给猫娘
         return {
             "date": day,
             "kind": "love_diary",
-            "content": text[:LOVE_DIARY_MAX_CHARS],
+            "content": body[:LOVE_DIARY_MAX_CHARS],
         }
 
     async def tool_list_days(self, *, limit: int = 10) -> dict:
@@ -2247,9 +4489,33 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
         return value
 
     async def tool_get_turn(self, *, index, date: str = "") -> dict:
-        value, error = self._value_of(await self.entry_get_turn(index=index, date=date))
+        value, error = self._value_of(
+            await self.entry_get_turn(index=index, date=date, _from_tool=True)
+        )
         if value is None:
             return {"output": {"reason": error}, "is_error": True, "error": "NO_SUCH_TURN"}
+        # 本轮叙白已经可见地回答过同一条：把她没赶上的叙白原话再交回给她，
+        # 她就能顺着答；同一轮第二次再取才回短句。
+        if value.get("found"):
+            key = f"turn:{value.get('date')}:{value.get('index')}"
+            rec = self._spirit_answer_for(key)
+            if rec:
+                return {
+                    "spoken": rec.get("spoken") or "叙白这一轮已经回答过了，直接接话就行。",
+                    "found": True,
+                    "already_given": True,
+                    "date": value.get("date"),
+                    "index": value.get("index"),
+                }
+            if self._llm_turn_already_served(key):
+                return {
+                    "spoken": "这一轮已经给你了，直接接话就行。",
+                    "found": True,
+                    "already_given": True,
+                    "date": value.get("date"),
+                    "index": value.get("index"),
+                }
+            self._mark_llm_turn_served(key)
         return value
 
     async def tool_read_day(self, *, date: str = "", start: int = 1, count: int = 50) -> dict:
@@ -2395,7 +4661,12 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
         matched = [item for item in items if item["unlock_day"] == day]
         if not matched:
             return {
-                "output": {"reason": f"{day} 没有时间胶囊"},
+                "output": {
+                    "reason": (
+                        f"{day} 没有时间胶囊。"
+                        "如果要的是对话原文第 N 条，改用 get_turn；要找某句话，改用 look。"
+                    )
+                },
                 "is_error": True,
                 "error": "NOT_FOUND",
             }
@@ -2420,104 +4691,11 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
         payload = {"opened": opened, "query": str(query or "").strip(), "reason": reason}
         if not opened:
             payload["hint"] = (
-                "拾光开关没打开：请主人到插件设置里开启「拾光 · 对话目录」，再输入 #拾光。"
+                f"拾光开关没打开：请{self.cfg.master_name}到插件设置里开启「拾光 · 对话目录」，再输入 #拾光。"
                 if reason == "catalog_disabled"
-                else "拾光窗口没能启动：把 reason 原样告诉主人，不要反复重试。"
+                else f"拾光窗口没能启动：把 reason 原样告诉{self.cfg.master_name}，不要反复重试。"
             )
         return payload
-
-    # ── Hosted UI ───────────────────────────────────────────────────
-
-    @ui.context(id="dashboard", title="对话编年史")
-    async def panel_context(self) -> dict:
-        if self.store is None:
-            return {
-                "ready": False,
-                "days": [],
-                "selected": "",
-                "chapter_text": "",
-                "diary_text": "",
-                "stats": {},
-                "llm": self._llm_status(),
-            }
-        today = local_day_key()
-        # 面板要扫描全部日期的章节/日记文件，全是同步文件 I/O：
-        # 放进线程执行，避免阻塞宿主事件循环（面板每次刷新都会走这里）。
-        return await asyncio.to_thread(self._panel_payload, today)
-
-    def _panel_payload(self, today: str) -> dict:
-        days = self._day_cards(
-            limit=PANEL_DAY_LIMIT, include_images=False, include_mood=False
-        )
-        selected = self._panel_day or (days[0]["date"] if days else today)
-        if selected not in {item["date"] for item in days}:
-            selected = days[0]["date"] if days else today
-        chapter_text = self.store.read_chapter(selected) or ""
-        diary_text = self.store.read_diary(selected) or ""
-        cat_diary_raw = self.store.read_cat_diary(selected) or ""
-        cat_diary_entries = self.store.cat_diary_entries(selected)
-        readable_private = bool(self.cfg.cat_diary_private_readable)
-        cat_diary_hidden = (
-            bool(cat_diary_entries)
-            and not readable_private
-            and self.store.cat_diary_all_private(selected)
-        )
-        cat_diary_text = self.store.cat_diary_markdown(
-            selected, include_private=readable_private
-        )
-        stats = self.store.stats()
-        capsules = capsule_mod.list_all(
-            self.store, today=today, include_text=True, limit=50
-        )
-        return {
-            "ready": True,
-            "today": today,
-            "days": days,
-            "days_count": stats["days"],
-            "chapters_count": stats["chapters"],
-            "diaries_count": stats["diaries"],
-            "today_turns": self.store.count_turns(today),
-            "selected": selected,
-            "selected_exists": bool(chapter_text or diary_text),
-            "chapter_text": chapter_text[:PANEL_TEXT_LIMIT],
-            "diary_text": diary_text[:PANEL_TEXT_LIMIT],
-            "chapter_truncated": len(chapter_text) > PANEL_TEXT_LIMIT,
-            "diary_truncated": len(diary_text) > PANEL_TEXT_LIMIT,
-            # 猫娘日记（任务3）
-            "cat_diary_text": cat_diary_text[:PANEL_TEXT_LIMIT],
-            "cat_diary_exists": bool(cat_diary_raw),
-            "cat_diary_hidden": cat_diary_hidden,
-            "cat_diary_truncated": len(cat_diary_text) > PANEL_TEXT_LIMIT,
-            "cat_diary_days": self.store.list_cat_diary_days(),
-            "cat_diary_entry_count": len(cat_diary_entries),
-            "memo_text": memo_mod.read(self.store, selected),
-            "memo_title": memo_mod.read_title(self.store, selected),
-            "llm": self._llm_status(),
-            "paths": {
-                "root": stats["root"],
-                "chapters": str(self.store.chapters_dir),
-                "diary": str(self.store.diary_dir),
-                "raw": str(self.store.raw_dir),
-                "cat_diary": str(self.store.cat_diary_dir),
-            },
-            # 静态浏览页（plugin.toml 里 [[plugin.ui.panel]] entry = "static/index.html"）
-            "ui_path": f"/plugin/{PLUGIN_ID}/ui/",
-            "numbering_hint": "每句前的 #编号 是当天第几条记录，可以直接让猫娘按编号调取原文。",
-            "memories_count": self.memories.count() if self.memories else 0,
-            "memories": [
-                {**item, "text": (item.get("text") or "")[:160]}
-                for item in (self.memories.list() if self.memories else [])[:60]
-            ],
-            # 时间胶囊：未到期的条目不会带正文
-            "capsules": capsules,
-            "capsules_due": sum(
-                1
-                for item in capsules
-                if item["unlock_day"] == today and not item["locked"]
-            ),
-            "config": self.cfg.as_public_dict(),
-        }
-
 
     # ── 内部实现 ────────────────────────────────────────────────────
 
@@ -2820,6 +4998,12 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
                     }
                 )
         items.sort(key=lambda item: (item["date"], item["created_at"]), reverse=True)
+        # 同一天内的序号（1 起）：按列表顺序编号，与此列表的展示顺序、叙白「第 N 张」口径一致。
+        counters: dict[str, int] = {}
+        for item in items:
+            date_key = item["date"]
+            counters[date_key] = counters.get(date_key, 0) + 1
+            item["index"] = counters[date_key]
         if limit and limit > 0:
             items = items[: int(limit)]
         # 列表只回元信息：缩略图由前端按"是否进入视口"逐张调用 get_image_thumb 懒加载，
@@ -2957,7 +5141,7 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
                 pass
 
     def _image_push_part(self, image_path: Path) -> dict | None:
-        """把图片读成 push_message 的 image part；太大时改发缩略图。"""
+        """把图片读成 push_message 的 image part；太大时改发缩略图（仍太大就再压小）。"""
 
         target = image_path
         try:
@@ -2976,7 +5160,38 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
             ".webp": "image/webp",
             ".bmp": "image/bmp",
         }.get(target.suffix.lower(), "image/jpeg")
+        if len(data) > PUSH_IMAGE_MAX_BYTES:
+            shrunk = self._shrink_image_bytes(target)
+            if shrunk is not None:
+                return {"type": "image", "data": shrunk, "mime": "image/jpeg"}
+            self.logger.warning(
+                "图片 {} 超过推送上限（{} 字节 > {}），宿主可能拒收",
+                target.name, len(data), PUSH_IMAGE_MAX_BYTES,
+            )
         return {"type": "image", "data": data, "mime": mime}
+
+    def _shrink_image_bytes(self, path: Path) -> bytes | None:
+        """用 Pillow 把图片压成足够小的 JPEG 字节（宿主 inline 上限内）；失败返回 ``None``。"""
+
+        image_module, ops_module = _pil_modules()
+        if image_module is None:
+            return None
+        try:
+            with image_module.open(path) as source:
+                frame = ops_module.exif_transpose(source)
+                if frame.mode != "RGB":
+                    frame = frame.convert("RGB")
+                for side, quality in ((360, 72), (240, 60), (160, 50)):
+                    copy = frame.copy()
+                    copy.thumbnail((side, side))
+                    buffer = io.BytesIO()
+                    copy.save(buffer, format="JPEG", quality=quality, optimize=True)
+                    data = buffer.getvalue()
+                    if len(data) <= PUSH_IMAGE_MAX_BYTES:
+                        return data
+        except Exception as exc:  # noqa: BLE001 - 压缩失败就退回原图字节
+            self.logger.warning("压缩图片失败：{}（{}）", path.name, exc)
+        return None
 
     # ── 模型目录（浏览页「模型配置」）─────────────────────────────────
 
@@ -3172,7 +5387,7 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
         last_error = ""
         for kwargs in attempts:
             try:
-                result = await asyncio.to_thread(lambda: getter(**kwargs))
+                result = await asyncio.to_thread(lambda kw=kwargs: getter(**kw))
             except TypeError:
                 continue
             except Exception as exc:  # noqa: BLE001 - 总线不可用不应中断采集
@@ -3196,6 +5411,19 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
 
     async def _harvest_from_bus(self) -> dict:
         """补录一轮：消息总线（用户消息）+ 宿主对话存储（双方完整对话）。"""
+
+        if self.store is None:
+            return {"polled": 0, "added": 0, "skipped": "not_ready"}
+        if not self._harvest_busy_lock.acquire(blocking=False):
+            # 上一轮补录还没结束（有 await），这一拍直接让过去，下一拍再来。
+            return {"polled": 0, "added": 0, "skipped": "busy"}
+        try:
+            return await self._harvest_from_bus_locked()
+        finally:
+            self._harvest_busy_lock.release()
+
+    async def _harvest_from_bus_locked(self) -> dict:
+        """``_harvest_from_bus`` 的正体；调用方必须持有 ``_harvest_busy_lock``。"""
 
         if self.store is None:
             return {"polled": 0, "added": 0, "skipped": "not_ready"}
@@ -3271,22 +5499,29 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
             master_name=self.cfg.master_name,
             catgirl_name=self.cfg.catgirl_name,
         )
+        # 猫娘变猫 / 被叫回来：宿主的系统环境提示就是低功耗信号。
+        try:
+            self._note_cat_sleep(collected)
+        except Exception:  # noqa: BLE001 - 信号解析失败不影响采集
+            pass
         if not self.cfg.capture_all_sources:
             collected = [turn for turn in collected if turn.role != "system"]
 
-        added = self._ingest(collected)
-        # 部分宿主不会把用户输入派发到 @message(source="chat")，
-        # 这里用补录到的新轮次兜底：#拾光 命令与放映自动暂停都按同一套判断。
-        # 只取比上次补录更新的轮次，避免每 60 秒把旧发言当成"猫娘刚开口"。
+        # 新轮次必须在入库前算好，并交给 L0 路由（@message 本机从不触发时的主入口）。
+        # 只取比上次补录更新的轮次，避免把旧发言当成「刚发生」。
         fresh = [
             turn
             for turn in collected
             if float(getattr(turn, "ts", 0) or 0) > self._harvest_seen_ts
         ]
+        added = self._ingest(collected)
+        routed_user = 0
         if fresh:
             self._harvest_seen_ts = max(float(getattr(t, "ts", 0) or 0) for t in fresh)
-            self._maybe_open_catalog(fresh)
-            self._maybe_pause_screening(fresh)
+            route_result = self._route_chat_turn(fresh, ingest=False)
+            if any(turn.role in (ROLE_USER, ROLE_UNKNOWN) for turn in fresh):
+                if not route_result.get("duplicate"):
+                    routed_user = 1
         if notes:
             self._warn_throttled("总线读取部分失败：{}", "；".join(notes))
         return {
@@ -3295,6 +5530,7 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
             "days": added,
             "notes": notes,
             "host_store": store_info,
+            "routed_user": routed_user,
         }
 
     def _capture_status(self) -> dict:
@@ -3459,36 +5695,571 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
                 return alt
         return day
 
-    async def _refresh_today_chapter(self, *, force: bool = False) -> None:
-        """按配置节流地刷新"今天"的章节，让用户随时能看到当天内容。"""
+    def _chapter_title(self, day: str, index: int | None = None) -> str:
+        """章节标题：手动设置 > 模型建议 > 从备忘录取随机一条 > 默认格式。"""
 
-        if self.store is None or not self._ready:
-            return
-        now = time.time()
-        interval = max(30, int(self.cfg.live_refresh_seconds or 300))
-        if not force and now - self._last_live_refresh < interval:
-            return
-        # 读原始记录、排版章节、落盘都是同步 I/O，放到线程里做，别卡住事件循环
-        await asyncio.to_thread(self._refresh_today_chapter_sync, now, force)
-
-    def _refresh_today_chapter_sync(self, now: float, force: bool) -> None:
-        day = local_day_key()
-        turns = harvest.resolve_roles(
-            self.store.load_turns(day),
-            master_name=self.cfg.master_name,
-            catgirl_name=self.cfg.catgirl_name,
+        if index is None:
+            index = self.store.day_index(day)
+        try:
+            default = self.cfg.chapter_title_format.format(
+                index=index, date=day, chapter=index
+            )
+        except (KeyError, IndexError, ValueError):
+            default = f"第 {index} 章 · {day}"
+        suggested = ""
+        if bool(getattr(self.cfg, "chapter_use_suggested_title", False)):
+            try:
+                suggested = memories_mod.title_suggestion(
+                    memories_mod.path_for(self.data_root), day
+                )
+            except OSError:
+                suggested = ""
+        return memo_mod.effective_title(
+            self.store,
+            day,
+            auto_from_memo=bool(self.cfg.auto_title_from_memo),
+            default=default,
+            suggested=suggested,
         )
-        # 无论这次是否真的落盘，都推进节流水位，避免每分钟重复进线程空跑。
-        self._last_live_refresh = now
-        if not turns and not force:
-            return
-        # 条数没变就说明当天没有新对话：不必重新排版、更不必重写磁盘文件。
-        if not force and self._chapter_revisions.get(day) == len(turns):
-            return
-        index = self.store.day_index(day)
-        markdown = chapter_mod.build_chapter(day, turns, self.cfg, index=index)
-        self.store.write_chapter(day, markdown)
-        self._chapter_revisions[day] = len(turns)
+
+    def _chapter_text(self, day: str, *, write: bool = True) -> str:
+        """读某天章节；缺文件时按需编排（``write`` 为真则顺手落盘）。
+
+        章节不再由定时器提前生成：只有真要读它时才排版，没人看的旧日期
+        连一个文件都不会产生。
+        """
+
+        if self.store is None or not day:
+            return ""
+        existing = self.store.read_chapter(day)
+        if existing is not None:
+            return existing
+        turns = self._turns_for(day)
+        if not turns:
+            return ""
+        markdown = chapter_mod.build_chapter(
+            day,
+            turns,
+            self.cfg,
+            index=self.store.day_index(day),
+            title=self._chapter_title(day),
+        )
+        if write:
+            self.store.write_chapter(day, markdown)
+        return markdown
+
+    # ── 日包：同一份素材，多次调用（缓存命中优先）─────────────────────
+
+    def _material_for(self, day: str, turns, stats, memo_text: str = "") -> str:
+        """取当天素材包：首次生成并落盘，之后只读，保证同一天逐字节不变。"""
+
+        builder = lambda: material_mod.build(  # noqa: E731 - 只是延迟求值
+            day, turns, stats, self.cfg, memo=memo_text
+        )
+        text, sha, created = material_mod.load_or_build(Path(self.data_root), day, builder)
+        if created:
+            self.logger.info(
+                "{} 素材包已生成：{} 字（sha1 {}），当天所有任务共用这份前缀", day, len(text), sha
+            )
+        return text
+
+    def _record_llm_call(
+        self,
+        day: str,
+        label: str,
+        meta: Mapping[str, Any] | None,
+        *,
+        ok: bool,
+        reason: str = "",
+        attempts: int = 1,
+    ) -> None:
+        """把每次调用（含缓存命中量）追加到 ``data/llm_calls.jsonl``，便于核对省钱。"""
+
+        meta = meta or {}
+        record = {
+            "ts": round(time.time(), 3),
+            "day": day,
+            "task": label,
+            "prompt_tokens": meta.get("prompt_tokens"),
+            "cached_tokens": meta.get("cached_tokens", 0),
+            "completion_tokens": meta.get("completion_tokens"),
+            "attempts": int(attempts or 1),
+            "ok": bool(ok),
+            "reason": reason or "",
+        }
+        try:
+            path = Path(self.data_root) / "llm_calls.jsonl"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+        except Exception as exc:  # noqa: BLE001 - 记账失败不影响主流程
+            self.logger.debug("写 llm_calls.jsonl 失败：{}", exc)
+
+    async def _llm_task(
+        self,
+        *,
+        day: str,
+        task: str,
+        material: str,
+        label: str,
+        timeout: float | None = None,
+        temperature: float = 0.3,
+        attempts: int | None = None,
+    ) -> tuple[str | None, str, int]:
+        """一次「system + 素材前缀 + 任务尾巴」调用，自带重试与记账。"""
+
+        meta: dict[str, Any] = {}
+        text, reason, used = await llm_mod.achat_completion_with_retry(
+            self.llm_endpoint,
+            material + "\n" + task,
+            attempts=int(attempts or self.cfg.llm_retry_attempts or 3),
+            timeout=float(timeout or min(self.cfg.llm_timeout_seconds, 90.0)),
+            temperature=temperature,
+            logger=self.logger,
+            retry_delay=2.0,
+            system=tasks_mod.SYSTEM,
+            meta=meta,
+        )
+        self._record_llm_call(
+            day, label, meta, ok=bool(text), reason=reason, attempts=used
+        )
+        if meta.get("cached_tokens"):
+            self.logger.debug(
+                "{} {}：缓存命中 {}/{} prompt token",
+                day, label, meta.get("cached_tokens"), meta.get("prompt_tokens"),
+            )
+        return text, reason, used
+
+    async def _llm_diary(
+        self, day: str, prepared: dict, *, material: str | None = None
+    ) -> tuple[str | None, str]:
+        """写日记的模型调度：默认「先出骨架 → 逐段写」。
+
+        为什么分段：DeepSeek 按**前缀**自动缓存，命中部分只算缓存价。这里把
+        人设规范放 ``system``（跨天不变），把当天素材包放 user 前缀（同一天不变），
+        每刀只在末尾追加一句不同的小指令，于是第 2 刀起素材全命中缓存，
+        连续多次调用几乎不增加成本；单刀输出短，也不会因为一次超时把整天日记丢掉。
+
+        ``material`` 由日包传入时直接复用那份已落盘的素材（与标题/备忘录/记忆卡
+        逐字节相同），保证缓存命中；``diary_segments <= 1`` 时退回整篇一次生成。
+        """
+
+        endpoint = self.llm_endpoint
+        if endpoint is None:
+            return None, "no_model"
+
+        segment_count = int(getattr(self.cfg, "diary_segments", 1) or 1)
+        stats = prepared.get("stats")
+        if segment_count <= 1 or stats is None:
+            meta: dict[str, Any] = {}
+            text, reason = await llm_mod.achat_completion(
+                endpoint,
+                prepared["prompt"],
+                timeout=self.cfg.llm_timeout_seconds,
+                temperature=self.cfg.llm_temperature,
+                logger=self.logger,
+                meta=meta,
+            )
+            self._record_llm_call(day, "diary_single", meta, ok=bool(text), reason=reason)
+            return text, reason
+
+        timeout = float(self.cfg.llm_timeout_seconds)
+        if not material:
+            material = self._material_for(
+                day, prepared["turns"], stats, prepared.get("memo", "")
+            )
+
+        outline, reason, _ = await self._llm_task(
+            day=day,
+            task=tasks_mod.diary_outline_task(self.cfg, segments=segment_count),
+            material=material,
+            label="diary_outline",
+            timeout=min(timeout, 60.0),
+            temperature=self.cfg.llm_temperature,
+            attempts=2,
+        )
+        if not outline:
+            self.logger.warning("{} 日记骨架失败（{}），退回整篇生成", day, reason)
+            return await llm_mod.achat_completion(
+                endpoint,
+                prepared["prompt"],
+                timeout=timeout,
+                temperature=self.cfg.llm_temperature,
+                logger=self.logger,
+            )
+
+        hints = diary_mod.parse_outline(outline, segment_count)
+        if not hints:
+            self.logger.warning(
+                "{} 日记骨架解析不出 {} 行时间线，退回整篇生成：{}",
+                day, segment_count, outline[:120],
+            )
+            return await llm_mod.achat_completion(
+                endpoint,
+                prepared["prompt"],
+                timeout=timeout,
+                temperature=self.cfg.llm_temperature,
+                logger=self.logger,
+            )
+
+        segment_chars = int(getattr(self.cfg, "diary_segment_chars", 220) or 220)
+        parts: list[str] = []
+        for index, hint in enumerate(hints, start=1):
+            text, reason, _ = await self._llm_task(
+                day=day,
+                task=tasks_mod.diary_segment_task(
+                    self.cfg,
+                    index,
+                    segment_count,
+                    hint,
+                    chars=segment_chars,
+                    outline_lines=hints,
+                    previous_text="\n\n".join(parts),
+                ),
+                material=material,
+                label=f"diary_seg{index}",
+                timeout=timeout,
+                temperature=self.cfg.llm_temperature,
+                attempts=2,
+            )
+            if not text:
+                self.logger.warning(
+                    "{} 日记第 {}/{} 段失败（{}），退回整篇生成",
+                    day, index, segment_count, reason,
+                )
+                return await llm_mod.achat_completion(
+                    endpoint,
+                    prepared["prompt"],
+                    timeout=timeout,
+                    temperature=self.cfg.llm_temperature,
+                    logger=self.logger,
+                )
+            parts.append(text.strip())
+
+        keywords = "、".join(term for term, _ in stats.keywords[:5])
+        body = "\n\n".join(parts)
+        self.logger.info(
+            "{} 日记分段写完：{} 段，模型调用 {} 次（素材前缀复用，第 2 刀起命中缓存）",
+            day, len(parts), len(parts) + 1,
+        )
+        return f"心情：{stats.mood_label}\n关键词：{keywords}\n---\n{body}", ""
+
+    async def _run_day_pack(
+        self,
+        day: str | None = None,
+        *,
+        with_title: bool = True,
+        with_memo: bool = True,
+        with_cards: bool = True,
+        with_diary: bool = True,
+        slow: bool = False,
+    ) -> dict:
+        """「前一天」的整理总包：标题 → 备忘录 → 记忆卡 → 日记，共用一份素材。
+
+        约束（缓存与可复现的前提）：
+        - 只处理 ``day < 今天`` 里**指定的一天**，调用方默认传昨天；
+        - 素材包落盘后不再重建，所以同一天内所有调用前缀逐字节相同；
+        - 逐个任务串行执行，单任务失败只重试它自己，不牵连其他任务；
+        - 已完成的环节跳过，失败的下个心跳继续（素材仍相同，缓存继续命中）。
+        """
+
+        if self.store is None:
+            return {"day": day or "", "status": "not_ready"}
+        day = day or local_day_key(time.time() - 86400)
+        if not day < local_day_key():
+            return {"day": day, "status": "skipped", "reason": "not_finished_day"}
+
+        raw_turns = await asyncio.to_thread(self.store.load_turns, day)
+        if not raw_turns:
+            return {"day": day, "status": "skipped", "reason": "no_turns"}
+
+        self._refresh_llm()
+        if self.llm_endpoint is None:
+            return {"day": day, "status": "skipped", "reason": "no_llm"}
+
+        turns = harvest.resolve_roles(
+            raw_turns, master_name=self.cfg.master_name, catgirl_name=self.cfg.catgirl_name
+        )
+        stats = diary_mod.analyze_day(day, turns, self.cfg)
+        # 有模型时把还没进备忘录的新对话补成「当天记录」（旧格式/没有前情提要的天不动）
+        await self._generate_memo_from_turns(day)
+        memo_text = memo_mod.read(self.store, day)
+        material = await asyncio.to_thread(self._material_for, day, turns, stats, memo_text)
+
+        result: dict[str, Any] = {"day": day, "status": "done", "tasks": {}}
+        memories_path = memories_mod.path_for(self.data_root)
+        state = self.store.load_state()
+        # 历史补录的老日期素材普遍更长（1 万 token 以上），预填充就要一两分钟，
+        # 沿用日常超时会让第一次调用必然打空，所以补录时单独放宽。
+        task_timeout = max(float(self.cfg.llm_timeout_seconds), 240.0) if slow else float(self.cfg.llm_timeout_seconds)
+
+        # 1) 章节标题
+        if not with_title or memories_mod.title_suggestion(memories_path, day):
+            result["tasks"]["title"] = "skipped"
+        else:
+            text, reason, _ = await self._llm_task(
+                day=day,
+                task=tasks_mod.title_task(day),
+                material=material,
+                label="title",
+                timeout=60.0,
+                temperature=0.4,
+            )
+            title = tasks_mod.parse_title(text or "")
+            if title:
+                memories_mod.save_title_suggestion(memories_path, day, title)
+                result["tasks"]["title"] = "ok"
+            else:
+                result["tasks"]["title"] = f"failed:{reason or 'empty'}"
+
+        # 2) 备忘录整理（只做去重归一，不改事实；差太多就放弃）
+        tidied_now = False
+        if not with_memo or not memo_text or memo_mod.read_tidy_mark(self.store, day):
+            result["tasks"]["memo"] = "skipped"
+        else:
+            text, reason, _ = await self._llm_task(
+                day=day,
+                task=tasks_mod.memo_task(day),
+                material=material,
+                label="memo",
+                timeout=task_timeout,
+                temperature=0.3,
+            )
+            cleaned = tasks_mod.parse_memo(text or "")
+            memo_preface, memo_records = memo_mod.split_sections(memo_text)
+            overlap_base = memo_records if (memo_preface and memo_records) else memo_text
+            if not cleaned:
+                result["tasks"]["memo"] = f"failed:{reason or 'empty'}"
+            elif _text_overlap(overlap_base, cleaned) < 0.5:
+                self.logger.warning("{} 整理结果与原备忘录差异过大，已放弃写回", day)
+                result["tasks"]["memo"] = "failed:too_different"
+            else:
+                if memo_preface:
+                    cleaned = memo_mod.compose(memo_preface, cleaned)
+                memo_mod.write(self.store, day, cleaned)
+                memo_mod.write_tidy_mark(
+                    self.store, day, time.strftime("%Y-%m-%d %H:%M")
+                )
+                memo_text = cleaned
+                tidied_now = True
+                state.setdefault("auto_tidy_days", [])
+                state["auto_tidy_days"] = (list(state["auto_tidy_days"]) + [day])[-30:]
+                state.get("auto_tidy_fail", {}).pop(day, None)
+                self.store.save_state(state)
+                result["tasks"]["memo"] = "ok"
+                self.logger.info("{} 备忘录已整理：{} 字", day, len(cleaned))
+
+        # 3) 记忆卡（每天最多试一次，避免"这天确实没事"被反复重试）
+        cards_now = [
+            card
+            for card in memories_mod.load(memories_path).get("cards", [])
+            if str(card.get("day") or "") == day
+        ]
+        tried = set(state.get("pack_cards_days") or [])
+        if not with_cards or cards_now or day in tried:
+            result["tasks"]["cards"] = "skipped"
+        else:
+            text, reason, _ = await self._llm_task(
+                day=day,
+                task=tasks_mod.cards_task(
+                    day,
+                    min_cards=int(getattr(self.cfg, "cards_daily_min", 1) or 1),
+                    max_cards=int(getattr(self.cfg, "cards_daily_max", 2) or 2),
+                ),
+                material=material,
+                label="cards",
+                timeout=task_timeout,
+                temperature=0.3,
+            )
+            sections = tasks_mod.parse_cards(text or "")
+            saved = 0
+            try:
+                saved = self._save_memory_cards(
+                    day,
+                    sections,
+                    memo_text,
+                    max_cards=int(getattr(self.cfg, "cards_daily_max", 2) or 2),
+                )
+            except Exception as exc:  # noqa: BLE001 - 卡片失败不影响其他任务
+                self.logger.warning("{} 写入记忆卡失败：{}", day, exc)
+            state = self.store.load_state()
+            state["pack_cards_days"] = (list(state.get("pack_cards_days") or []) + [day])[-30:]
+            self.store.save_state(state)
+            result["tasks"]["cards"] = (
+                f"ok:{saved}" if text else f"failed:{reason or 'empty'}"
+            )
+
+        # 4) 日记
+        if not with_diary or self.store.has_diary(day):
+            result["tasks"]["diary"] = "skipped"
+        else:
+            prepared = {
+                "turns": turns,
+                "stats": stats,
+                "memo": memo_text,
+                "prompt": diary_mod.build_llm_prompt(
+                    day, turns, stats, self.cfg, memo=memo_text
+                ),
+            }
+            llm_raw, reason = await self._llm_diary(day, prepared, material=material)
+            if not llm_raw:
+                result["tasks"]["diary"] = f"failed:{reason or 'empty'}"
+                result["status"] = "partial"
+            else:
+                diary_markdown, info = diary_mod.compose_diary(
+                    day, turns, self.cfg, llm_raw=llm_raw, llm_model=self.llm_endpoint.model
+                )
+                await asyncio.to_thread(self.store.write_diary, day, diary_markdown)
+                result["tasks"]["diary"] = "ok"
+                result["diary"] = {
+                    "engine": info.get("engine"),
+                    "chars": len(diary_markdown),
+                    "mood": info.get("mood_label"),
+                }
+                self.logger.info(
+                    "{} 日包写日记完成：{} 字（{}）",
+                    day, len(diary_markdown), info.get("engine"),
+                )
+
+        if tidied_now:
+            result["memo_tidied"] = True
+        return result
+
+    # ── 历史积压补录：半小时一天、每天上限 10 天 ─────────────────────
+
+    def _backfill_candidates(self) -> list[str]:
+        """还没整理好的日期（升序）：缺日记，或备忘录还没整理过。"""
+
+        if self.store is None:
+            return []
+        today = local_day_key()
+        pending: list[str] = []
+        for day in self.store.list_raw_days():
+            if day >= today:
+                continue
+            if not self.store.has_diary(day):
+                pending.append(day)
+            elif memo_mod.read(self.store, day).strip() and not memo_mod.read_tidy_mark(self.store, day):
+                pending.append(day)
+        return pending
+
+    def _save_backfill(self, state: dict, job: dict) -> None:
+        state["backfill_job"] = job
+        self.store.save_state(state)
+
+    def _load_backfill(self, state: dict) -> dict:
+        job = dict(state.get("backfill_job") or {})
+        job.setdefault("enabled", False)
+        job.setdefault("done", [])
+        job.setdefault("gave_up", {})
+        job.setdefault("count", 0)
+        job.setdefault("count_date", "")
+        job.setdefault("last_run_ts", 0.0)
+        job.setdefault("interval", BACKFILL_INTERVAL_SECONDS)
+        job.setdefault("limit_per_day", BACKFILL_MAX_PER_DAY)
+        return job
+
+    async def _backfill_step(self) -> dict:
+        """跑一步历史补录：到点才处理一天，每天不超过上限。
+
+        一次只做一天，做完就落盘记账；失败的日期最多试 BACKFILL_MAX_TRIES 次，
+        之后跳过，免得一个坏日期把整个队列卡死。
+        """
+
+        if self.store is None:
+            return {"status": "not_ready"}
+        state = self.store.load_state()
+        job = self._load_backfill(state)
+        if not job.get("enabled"):
+            return {"status": "idle"}
+
+        today = local_day_key()
+        if job.get("count_date") != today:
+            job["count_date"] = today
+            job["count"] = 0
+
+        limit = int(job.get("limit_per_day") or BACKFILL_MAX_PER_DAY)
+        if int(job.get("count") or 0) >= limit:
+            self._save_backfill(state, job)
+            return {"status": "daily_limit", "count": job["count"], "limit": limit}
+
+        now = time.time()
+        interval = int(job.get("interval") or BACKFILL_INTERVAL_SECONDS)
+        last = float(job.get("last_run_ts") or 0.0)
+        if last and now - last < interval:
+            return {"status": "waiting", "next_in": int(interval - (now - last))}
+
+        done = list(dict.fromkeys(job.get("done") or []))
+        gave_up = dict(job.get("gave_up") or {})
+        candidates = [
+            day
+            for day in self._backfill_candidates()
+            if day not in done and int(gave_up.get(day) or 0) < BACKFILL_MAX_TRIES
+        ]
+        if not candidates:
+            job["enabled"] = False
+            job["last_run_ts"] = now
+            self._save_backfill(state, job)
+            self.logger.info("历史积压补录完成：共处理 {} 天", len(done))
+            return {"status": "finished", "done": len(done)}
+
+        day = candidates[0]
+        try:
+            pack = await self._run_day_pack(day, with_cards=False, slow=True)
+        except Exception as exc:  # noqa: BLE001 - 单天失败不拖垮队列
+            self.logger.warning("历史补录 {} 失败：{}", day, exc)
+            pack = {"status": "failed", "tasks": {}}
+
+        diary_ok = self.store.has_diary(day)
+        memo_ready = (
+            not memo_mod.read(self.store, day).strip()
+            or bool(memo_mod.read_tidy_mark(self.store, day))
+        )
+        finished = diary_ok and memo_ready
+        tries = 0
+        if finished:
+            done.append(day)
+            gave_up.pop(day, None)
+            outcome = "完成"
+        else:
+            tries = int(gave_up.get(day) or 0) + 1
+            gave_up[day] = tries
+            outcome = f"未完成（第 {tries} 次）"
+            if tries >= BACKFILL_MAX_TRIES:
+                self.logger.warning("历史补录 {} 连续失败 {} 次，跳过", day, tries)
+
+        job["done"] = done[-4000:]
+        job["gave_up"] = gave_up
+        # 配额按“结案的天数”算：成功或彻底放弃才算一篇，重试不占名额
+        retired = finished or tries >= BACKFILL_MAX_TRIES
+        if retired:
+            job["count"] = int(job.get("count") or 0) + 1
+        job["last_run_ts"] = now
+        self._save_backfill(state, job)
+        self.logger.info(
+            "历史补录 {}/{}：{} → {}（{}）",
+            job["count"], limit, day, outcome, pack.get("tasks"),
+        )
+        return {
+            "status": "done" if finished else "retry",
+            "day": day,
+            "count": job["count"],
+            "limit": limit,
+            "tasks": pack.get("tasks"),
+        }
+
+    @timer_interval(id="backfill_tick", seconds=BACKFILL_TICK_SECONDS, auto_start=True)
+    async def backfill_tick(self, **_):
+        """历史积压队列的心跳：每 5 分钟看一眼，到 30 分钟才真正做一天。"""
+
+        try:
+            result = await self._backfill_step()
+        except Exception as exc:  # noqa: BLE001 - 队列异常只记日志
+            self.logger.warning("历史补录心跳异常：{}", exc)
+            return Ok({"status": "error", "reason": str(exc)})
+        if result.get("status") not in ("idle", "waiting"):
+            self.logger.info("backfill_tick：{}", result)
+        return Ok(result)
 
     async def _build_day(
         self,
@@ -3497,6 +6268,7 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
         with_diary: bool = True,
         use_llm: bool = True,
         force: bool = False,
+        write_chapter: bool = True,
     ) -> dict:
         """生成某一天的章节（与可选日记），返回结果摘要。
 
@@ -3516,6 +6288,7 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
             bool(with_diary),
             bool(use_llm),
             bool(force),
+            bool(write_chapter),
         )
         if prepared is None:
             return {"day": day, "skipped": "already_built"}
@@ -3524,13 +6297,7 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
         llm_model = ""
         model_reason = ""
         if prepared["needs_diary"] and prepared["use_model"]:
-            llm_raw, model_reason = await llm_mod.achat_completion(
-                self.llm_endpoint,
-                prepared["prompt"],
-                timeout=self.cfg.llm_timeout_seconds,
-                temperature=self.cfg.llm_temperature,
-                logger=self.logger,
-            )
+            llm_raw, model_reason = await self._llm_diary(day, prepared)
             if llm_raw:
                 llm_model = self.llm_endpoint.model
             else:
@@ -3562,7 +6329,7 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
         }
 
     def _prepare_day_build(
-        self, day: str, with_diary: bool, use_llm: bool, force: bool
+        self, day: str, with_diary: bool, use_llm: bool, force: bool, write_chapter: bool = True
     ) -> dict | None:
         """章节生成中不依赖模型的同步部分：读原话、定标题、写章节、备提示词。"""
 
@@ -3578,35 +6345,27 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
         )
         index = self.store.day_index(day)
 
-        # 章节标题：用户自定义 > 自动从备忘录取随机一条 > 默认格式
-        try:
-            default_title = self.cfg.chapter_title_format.format(
-                index=index, date=day, chapter=index
-            )
-        except (KeyError, IndexError, ValueError):
-            default_title = f"第 {index} 章 · {day}"
-        chapter_title = memo_mod.effective_title(
-            self.store,
-            day,
-            auto_from_memo=bool(self.cfg.auto_title_from_memo),
-            default=default_title,
-        )
+        chapter_title = self._chapter_title(day, index)
 
         if needs_chapter:
             chapter_markdown = chapter_mod.build_chapter(
                 day, turns, self.cfg, index=index, title=chapter_title
             )
-            self.store.write_chapter(day, chapter_markdown)
+            if write_chapter:
+                self.store.write_chapter(day, chapter_markdown)
         else:
             chapter_markdown = self.store.read_chapter(day) or ""
 
         # 日记来源：备忘录为主、对话为辅（任务改动）——读当天备忘录正文作主干
         prompt = ""
+        stats = None
+        memo_text = ""
         use_model = bool(needs_diary and use_llm and self.llm_endpoint is not None)
         if use_model:
             stats = diary_mod.analyze_day(day, turns, self.cfg)
+            memo_text = memo_mod.read(self.store, day)
             prompt = diary_mod.build_llm_prompt(
-                day, turns, stats, self.cfg, memo=memo_mod.read(self.store, day)
+                day, turns, stats, self.cfg, memo=memo_text
             )
 
         return {
@@ -3615,6 +6374,8 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
             "needs_diary": needs_diary,
             "use_model": use_model,
             "prompt": prompt,
+            "stats": stats,
+            "memo": memo_text,
         }
 
     def _finish_day_build(
@@ -3658,6 +6419,14 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
         )
         return chapter_markdown, diary_markdown, diary_info
 
+    def _pending_diary_days(self) -> list[str]:
+        """还没写日记的「已结束」日期（``day < 今天``），升序返回。"""
+
+        if self.store is None:
+            return []
+        today = local_day_key()
+        return [day for day in self.store.list_raw_days() if day < today and not self.store.has_diary(day)]
+
     async def _finalize_pending(self, *, backfill_days: int = 0) -> list[str]:
         """结算所有"已经结束但还没生成日记"的日期。
 
@@ -3679,10 +6448,12 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
                     candidates.append(day)
 
         for day in sorted(set(candidates)):
-            if self.store.has_chapter(day) and self.store.has_diary(day):
+            # 结算只补日记：章节是按需生成的，不参与这里的判断
+            if self.store.has_diary(day):
                 continue
             try:
-                await self._build_day(day, use_llm=True, force=False)
+                # 结算只写日记；章节留给真正要读它时按需生成
+                await self._build_day(day, use_llm=True, force=False, write_chapter=False)
                 built.append(day)
             except Exception as exc:  # noqa: BLE001 - 单天失败不影响其余
                 self.logger.warning("结算 {} 失败：{}", day, exc)
@@ -3714,6 +6485,7 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
         # 猫娘日记的日期一次取齐（底层有目录签名缓存），免得为每天解析一遍条目 JSON
         cat_days = set(self.store.list_cat_diary_days())
         for day in reversed(days):
+            turns = self.store.turn_count(day)
             has_diary = self.store.has_diary(day)
             mood = ""
             if include_mood and has_diary:
@@ -3725,22 +6497,12 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
             # 章节标题与生成时同一口径：手动 > 自动从备忘录取 > 默认格式。
             # 只读，不落盘；面板在日期旁边展示用它。
             idx = index_by_day.get(day) or self.store.day_index(day)
-            try:
-                default_title = self.cfg.chapter_title_format.format(
-                    index=idx, date=day, chapter=idx
-                )
-            except (KeyError, IndexError, ValueError):
-                default_title = f"第 {idx} 章 · {day}"
-            chapter_title = memo_mod.effective_title(
-                self.store,
-                day,
-                auto_from_memo=bool(self.cfg.auto_title_from_memo),
-                default=default_title,
-            )
+            chapter_title = self._chapter_title(day, idx)
             card = {
                 "date": day,
-                "turns": self.store.turn_count(day),
-                "chapter": self.store.has_chapter(day),
+                "turns": turns,
+                # 章节按需生成：有对话就能读出来，和"文件是否已落盘"无关
+                "chapter": turns > 0 or self.store.has_chapter(day),
                 "diary": has_diary,
                 # 猫娘自己写的日记（任务2/3 面板标记用）
                 "cat_diary": day in cat_days,

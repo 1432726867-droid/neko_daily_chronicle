@@ -1,50 +1,40 @@
-# AGENTS.md · 改动导航
+# AGENTS.md · 30 秒入口
 
-给 AI/协作者的最小阅读地图：先按「改哪里」定位文件，只读相关函数，不要整文件通读。
+给 AI / 协作者：**详细索引在 `KNOWLEDGE.md`，这一页只放不能忘的规矩。**
 
-## 不要读（与改动无关）
+新对话里被要求改功能时，按这个顺序走，别整文件读：
+
+1. 打开 `KNOWLEDGE.md` §3「需求 → 位置」，找到文件与符号名；
+2. `python tools/symbols.py <符号或中文关键词>` 拿 `文件:行号`（`--file routers/` 限定目录，`--tests` 连测试）；
+3. `Read` 那一小段，改完跑下面的验证。
+
+## 不要读
 
 | 路径 | 原因 |
 | --- | --- |
-| `vendor/` | Tcl/Tk 运行时兜底，靠拾光窗口间接使用，改业务不涉及 |
-| `.codegraph/` | CodeGraph 本地索引数据库 |
-| `.tmp-tests/` `.pytest_cache/` `.ruff_cache/` `__pycache__/` | 测试与缓存产物 |
-| `i18n/*.json` | 只在改文案时读对应 key |
-| `static/index.html` 的 CSS（7–471 行） | 只在改样式时读 |
-| `config.schema.json` | 只在增删配置项时读 |
+| `__init__.py`（约 6.5k 行） | 先 Grep/`symbols.py` 定位方法，再按行号局部读，禁止整文件加载 |
+| `static/index.html`（约 3.7k 行） | 单文件内联 CSS+JS；CSS 1–471 行与业务无关，JS 按 `// ── 段名` 跳读 |
+| `DEVELOPER.md` / `README.md` | 面向人的说明与 CHANGELOG，定位代码时不需要读 |
+| `config.schema.json` | 只按字段名 Grep，不要通读 |
+| `vendor/` `.codegraph/` `__pycache__/` `.tmp-tests/` `.pytest_cache/` | 运行时兜底与可重建产物 |
 
-`__init__.py` 约 3.6k 行：先用 Grep 定位方法名，再按行号局部读，不要整文件加载。
-
-## 改哪里
-
-| 需求 | 文件 |
-| --- | --- |
-| 章节编排、日记生成 | `chronicle/chapter.py`、`chronicle/diary.py` |
-| 落盘/去重/检索/文件路径 | `chronicle/store.py`；编号与按序号取原文在 `chronicle/reader.py` |
-| 轮次模型、宿主消息归一 | `chronicle/models.py`、`chronicle/harvest.py`、`chronicle/host_store.py` |
-| 备忘录与章节标题 | `chronicle/memo.py` |
-| 模型请求/重试/端点解析 | `chronicle/llm.py` |
-| 时间胶囊 | `chronicle/capsule.py` + `routers/capsule.py` |
-| 放映厅状态机/观后感 | `chronicle/screening.py`、`chronicle/screening_review.py` + `routers/screening.py` |
-| 拾光对话目录 | 纯逻辑 `chronicle/catalog.py`；Tk 窗口 `chronicle/catalog_window.py` |
-| 配置解析/热更新 | `chronicle/config.py`，字段默认值在 `plugin.toml` 与 `config.schema.json` |
-| 某个前端入口（HTTP/ ui.action） | `routers/<功能域>.py`，每个 Router 只放 `@plugin_entry`，状态仍在主类 |
-| 猫娘工具 `chronicle`（5 个 action） | `__init__.py`：`tool_chronicle` → `_run_chronicle_action` |
-| 宿主面板 | `ui/panel.tsx` |
-| 浏览页 | `static/index.html`（内联 CSS + JS 单文件） |
-
-## 关键结构
-
-- `routers/*.py`：按功能域拆分的入口，通过 `PluginRouter` 注册，经 `self.main_plugin` 访问主类状态。
-- `chronicle/*.py`：纯逻辑，只依赖标准库，不 import `plugin.sdk`，可脱离宿主单测。
-- 数据目录：`raw/`（原始 JSONL，只追加）、`chapters/`、`diary/`、`neko_diary/`、`capsules/`、`screenings/`、`images/`。
-- 插件仅暴露 1 个 LLM 工具 `chronicle`（read_diary/write_diary/write_capsule/read_capsule/get_turn）。
-
-## 验证
+## 改完必须做的事
 
 ```powershell
-python -m unittest discover -s tests -t .
-python -m py_compile __init__.py   # 单文件语法检查
+python tools/check_plugin.py             # 清单/入口/资源/全部文件可编译
+python -m unittest discover -s tests -t .  # 单元 + 入口冒烟（只能用 unittest，pytest 会因缺宿主 SDK 失败）
 ```
 
-本仓库测试是 `unittest`；直接用 `pytest` 会因缺少宿主 `plugin` SDK 在收集阶段失败。
+- 改了功能：同步 `KNOWLEDGE.md` §3（用用户会说的话当关键词）与该文件的规模描述。
+- 改了入口 `id`：同步 `KNOWLEDGE.md` §5、`i18n/zh-CN.json`、`i18n/en.json` 和 `static/index.html` 的调用点。
+- 新增缓存/日志/临时目录：立刻加进 `.gitignore`。
+- 新增入口：key 命名 `entries.<camelCase(id)>.name/.description`（字段用 `fields.<name>`），
+  中英文两份都要加，`python tools/check_i18n.py` 必须全绿。
+
+## 三条硬约束
+
+1. `raw/` 只追加，永不回写；要"修正"就重算章节与日记。
+2. 同一天的素材包只生成一次、逐字节稳定（DeepSeek 前缀缓存靠它），别改拼接顺序。
+3. 模型任务只跑在 `day < today`；胶囊到期前不下发正文。
+
+坑与细节（`main` 入口去重、消息总线只给用户那一半、落盘布局等）见 `KNOWLEDGE.md` §7–§9。

@@ -223,6 +223,8 @@
   .toolcall-badge.ok { background: #e3f8e8; color: #1f7a3d; }
   .toolcall-badge.fail { background: #fdeaea; color: #b02a2a; }
   .toolcall-error { color: #b02a2a; font-size: 12px; }
+  .toolcall-detail { flex-basis: 100%; color: var(--muted); font-size: 12px; line-height: 1.5; word-break: break-all; }
+  .toolcall-result { flex-basis: 100%; color: #5b4a63; font-size: 12px; line-height: 1.5; word-break: break-all; }
   .config-modal { width: min(700px, 94vw); }
   .config-group {
     border: 1px solid var(--line-soft); border-radius: 12px;
@@ -322,6 +324,13 @@
   .photo .day-tag {
     position: absolute; left: 6px; top: 6px; padding: 1px 7px;
     border-radius: 999px; background: var(--grad); color: #fff; font-size: 10px; font-weight: 700;
+  }
+  /* 图片左上角序号：跟叙白「第 N 张照片」的口径一致，避免选错 */
+  .photo .idx-tag {
+    position: absolute; left: 6px; top: 6px; padding: 1px 8px;
+    border-radius: 999px; background: var(--grad); color: #fff;
+    font-size: 11px; font-weight: 700; letter-spacing: .5px;
+    box-shadow: 0 1px 4px rgba(74, 42, 51, .35); pointer-events: none;
   }
   #photo-overlay .modal { width: min(1100px, 96vw); padding: 12px; background: rgba(255,255,255,.96); }
   #photo-overlay img { width: 100%; max-height: 82vh; object-fit: contain; border-radius: 10px; display: block; }
@@ -468,6 +477,89 @@
   }
   .screening-review .review-meta { color: var(--muted); font-size: 11px; margin-bottom: 4px; }
   .screening-cover-name { font-size: 12px; color: var(--text); word-break: break-all; }
+
+  /* ── 记忆卡：卡片墙 + 右侧抽屉 ─────────────────── */
+  .cards-chips { display: flex; gap: 6px; flex-wrap: wrap; }
+  .cards-chip {
+    border: 1px solid var(--line-soft); background: #fff; color: var(--muted);
+    border-radius: 999px; padding: 5px 12px; font-size: 12px; font-weight: 600;
+    font-family: inherit; cursor: pointer; transition: all .15s ease;
+  }
+  .cards-chip:hover { background: var(--pink-soft); color: var(--accent); transform: none; box-shadow: none; }
+  .cards-chip.active { background: var(--pink-soft); color: var(--accent); border-color: var(--pink); }
+  #cards-wall {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+    gap: 12px; margin-top: 8px;
+  }
+  .cards-group { grid-column: 1 / -1; color: var(--muted); font-size: 12px; font-weight: 700; }
+  .card-tile {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
+    padding: 12px; cursor: pointer; display: flex; flex-direction: column; gap: 6px;
+  }
+  .card-tile:hover { border-color: var(--pink); box-shadow: var(--shadow-sm); }
+  .card-tile.archived { opacity: .72; }
+  .ct-head { display: flex; align-items: flex-start; gap: 6px; }
+  .ct-title {
+    flex: 1; min-width: 0; font-size: 14px; font-weight: 800; color: var(--text);
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  }
+  .ct-pin { font-size: 12px; line-height: 1.4; }
+  .ct-seq {
+    flex: none; font-size: 11px; font-weight: 800; color: #fff; background: var(--pink);
+    border-radius: 999px; padding: 1px 6px; line-height: 1.5;
+  }
+  .ct-meta { font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ct-body {
+    font-size: 12px; line-height: 1.6; color: var(--text);
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  }
+  .ct-foot { display: flex; gap: 4px; flex-wrap: wrap; align-items: center; }
+  .ct-tag, .ct-badge {
+    font-size: 10px; font-weight: 700; padding: 1px 7px; border-radius: 999px;
+    background: var(--pink-soft); color: var(--accent);
+  }
+  .ct-badge { margin-left: auto; background: var(--peach-soft); color: var(--warn); }
+  .ct-badge.draft { margin-left: 0; }
+  #cards-progress {
+    border: 1px solid var(--line-soft); border-radius: 12px; padding: 10px 12px;
+    background: #fffafc; margin-top: 10px;
+  }
+  .cards-log { font-size: 12px; line-height: 1.7; color: var(--muted); }
+  .cards-log.ok { color: var(--good); }
+  .cards-log.fail { color: var(--bad); }
+  .cards-log.skip { color: var(--muted); }
+  #card-overlay { position: fixed; inset: 0; background: rgba(74, 42, 51, .28); z-index: 39; }
+  #card-drawer {
+    position: fixed; top: 0; right: 0; height: 100vh; overflow: auto;
+    width: 420px; max-width: 92vw; padding: 16px 18px;
+    background: var(--panel); border-left: 1px solid var(--line-soft);
+    box-shadow: var(--shadow); z-index: 40;
+  }
+  @media (max-width: 520px) {
+    #card-drawer { position: absolute; left: 0; right: 0; width: auto; max-width: none; }
+  }
+  .card-label { display: block; font-size: 12px; font-weight: 700; color: var(--muted); margin: 10px 0 4px; }
+  .card-static { display: flex; gap: 8px; font-size: 13px; padding: 4px 0; }
+  .card-static span:first-child { color: var(--muted); flex: none; width: 42px; }
+  .card-quote {
+    border-left: 3px solid var(--pink); padding: 2px 0 2px 9px; margin-bottom: 6px;
+    font-size: 12px; line-height: 1.6; color: var(--text); white-space: pre-wrap;
+  }
+  .card-quote .who { color: var(--muted); font-size: 11px; display: block; }
+  #card-title, #card-tags { width: 100%; }
+  #card-summary {
+    width: 100%; box-sizing: border-box; padding: 8px 10px; resize: vertical;
+    border: 1px solid var(--line); border-radius: 10px;
+    font: 13px/1.7 'Microsoft YaHei', sans-serif; color: var(--text);
+  }
+  #card-summary[readonly] { background: #fffafc; }
+  #card-title:focus, #card-tags:focus, #card-summary:focus {
+    outline: none; border-color: var(--pink); box-shadow: 0 0 0 3px rgba(255, 141, 180, .22);
+  }
+  #card-source { margin-left: 0; }
+  #card-source.clickable { cursor: pointer; text-decoration: underline; }
+  #card-dirty { color: var(--warn); font-size: 12px; font-weight: 700; }
+  .card-drawer-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 14px; }
 </style>
 </head>
 <body>
@@ -485,6 +577,9 @@
     <button id="btn-day">✨ 生成所选日期</button>
     <input id="search" placeholder="搜索对话原文，例如：油菜花" style="min-width:240px" />
     <button id="btn-search">🔍 搜索</button>
+    <label id="semantic-toggle" class="hint" hidden title="按意思找，不要求出现原字">
+      <input type="checkbox" id="search-semantic" /> 🧠 语义
+    </label>
     <button id="btn-models">⚙️ 模型配置</button>
     <button id="btn-config">🛠️ 插件配置</button>
     <button id="btn-gallery">🖼️ 相册合集</button>
@@ -549,13 +644,13 @@
 <div id="toolcalls-overlay" class="overlay" hidden>
   <div class="modal">
     <div class="modal-head">
-      <div class="modal-title">🧚 叙白 · 工作记录</div>
+      <div class="modal-title" id="toolcalls-title">🧚 叙白 · 工作记录</div>
       <div class="modal-actions">
         <span class="muted" id="toolcalls-summary"></span>
         <button id="btn-toolcalls-close">关闭</button>
       </div>
     </div>
-    <div class="modal-sub">叙白每次帮猫娘做事都记在这里：动作、参数摘要、是否成功和耗时。正文不记录。</div>
+    <div class="modal-sub" id="toolcalls-sub">叙白每次帮猫娘做事都记在这里：动作、参数摘要、结果摘要（是否命中/条数/口播预览）、是否成功和耗时。日记等正文不记录。</div>
     <div class="toolcalls-list" id="toolcalls-list"></div>
   </div>
 </div>
@@ -669,6 +764,7 @@
       <div class="tab" data-tab="diary">📔 日记</div>
       <div class="tab" data-tab="diaries">🐱 猫娘日记</div>
       <div class="tab" data-tab="memo">📝 备忘录</div>
+      <div class="tab" data-tab="cards">📇 记忆卡</div>
       <div class="tab" data-tab="memories">⭐ 回忆录</div>
       <div class="tab" data-tab="capsule">💌 时间胶囊</div>
     </div>
@@ -802,7 +898,64 @@
       <div class="hint" style="margin:0 0 8px"><span id="memo-tidy-hint" style="color:var(--accent);font-weight:600"></span>每隔约 30 分钟抓一次宿主的 system 备忘录，只追加新增段；可在此手动修改或立即抓取。</div>
       <textarea id="memo" rows="18" style="width:100%; padding:8px; border:1px solid var(--line); border-radius:10px; font:13px/1.7 Consolas,'Microsoft YaHei',monospace; box-sizing:border-box" placeholder="每天新增的备忘录会自动追加到这里……"></textarea>
     </div>
+    <div id="view-cards" hidden>
+      <div class="bar" style="margin:0 0 8px">
+        <input id="cards-search" placeholder="搜标题 / 别名" style="min-width:200px" />
+        <div class="cards-chips" id="cards-chips">
+          <button class="cards-chip active" data-filter="all">全部</button>
+          <button class="cards-chip" data-filter="chapter">章节</button>
+          <button class="cards-chip" data-filter="diary">日记</button>
+          <button class="cards-chip" data-filter="manual">手写</button>
+          <button class="cards-chip" data-filter="pinned">📌 已固定</button>
+          <button class="cards-chip" data-filter="archived">已归档</button>
+        </div>
+        <button class="primary" id="cards-generate" style="margin-left:auto">✨ 生成</button>
+        <button id="cards-new">＋ 新建</button>
+      </div>
+      <div class="hint" id="cards-meta" style="margin:0 0 8px"></div>
+      <div id="cards-wall"></div>
+      <div class="hint" id="cards-empty" hidden></div>
+      <div id="cards-progress" hidden>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+          <div class="hint" id="cards-progress-text" style="margin:0"></div>
+          <button class="tab" id="cards-stop" type="button" hidden>⏹ 停止</button>
+        </div>
+        <div id="cards-progress-log"></div>
+      </div>
+      <div id="card-overlay" hidden></div>
+      <div id="card-drawer" hidden>
+        <div class="bar" style="margin:0 0 4px">
+          <strong style="color:var(--accent);font-size:14px">记忆卡</strong>
+          <span id="card-dirty" hidden style="margin-left:auto">● 已修改</span>
+        </div>
+        <label class="card-label" for="card-title">标题（<span id="card-title-count">0/20</span>）</label>
+        <input id="card-title" maxlength="20" placeholder="4~20 字，带上人、地点或「第一次」" />
+        <div class="card-static"><span>时间</span><span id="card-when">—</span></div>
+        <div class="card-static"><span>地点</span><span id="card-place">—</span></div>
+        <div class="bar" style="margin:12px 0 4px">
+          <span class="card-label" style="margin:0">发生了什么</span>
+          <button id="card-edit" style="margin-left:auto;padding:3px 10px;font-size:11px">编辑内容</button>
+        </div>
+        <textarea id="card-summary" rows="6" maxlength="400" readonly placeholder="写清时间、地点、发生了什么、结果，不抒情。"></textarea>
+        <label class="card-label" for="card-tags">标签（逗号分隔）</label>
+        <input id="card-tags" placeholder="散步，雨天" />
+        <div id="card-quotes" hidden></div>
+        <div class="card-label" style="margin-top:12px">来源</div>
+        <div><span class="ct-badge" id="card-source">手写</span></div>
+        <div class="card-drawer-actions">
+          <button class="primary" id="card-save">保存</button>
+          <button id="card-pin">📌 固定</button>
+          <button id="card-archive">归档</button>
+          <button id="card-close">关闭</button>
+        </div>
+      </div>
+    </div>
     <div id="view-search" hidden>
+      <div class="bar" id="semantic-bar" hidden style="margin:0 0 8px">
+        <span class="muted" id="semantic-meta"></span>
+        <button id="btn-semantic-sync">🔄 同步索引</button>
+        <span class="hint">导出章节/日记/备忘录到 basic-memory（私密条目不导出）并重建索引；只在你点的时候才跑，平时不常驻。</span>
+      </div>
       <ul class="results" id="results"></ul>
     </div>
     <div id="view-memories" hidden>
@@ -812,7 +965,14 @@
     <div id="view-capsule" hidden>
       <div class="bar" style="margin:0 0 8px">
         <span class="muted">写给未来某一天的话</span>
-        <input id="capsule-date" type="date" style="min-width:150px" />
+        <span class="capsule-date-group" style="display:inline-flex;align-items:center;gap:4px">
+          <input id="capsule-year" type="text" inputmode="numeric" maxlength="4" placeholder="YYYY" style="width:58px;text-align:center" />
+          <span class="muted">年</span>
+          <input id="capsule-month" type="text" inputmode="numeric" maxlength="2" placeholder="MM" style="width:40px;text-align:center" />
+          <span class="muted">月</span>
+          <input id="capsule-day" type="text" inputmode="numeric" maxlength="2" placeholder="DD" style="width:40px;text-align:center" />
+          <span class="muted">日</span>
+        </span>
         <button id="btn-capsule-write" class="primary">封存时间胶囊</button>
         <span class="hint">到期前只显示日期，到期后正文才会出现。</span>
       </div>
@@ -833,7 +993,12 @@ const PAGE = 200;
 const state = {
   days: [], selected: "", rows: [], total: 0, tab: "chat", memories: new Set(), copy: null,
   chapterImages: [], imageTarget: "", chapterImageDay: "", memoTidiedAt: "",
+  semantic: null, semanticTimer: null,
   menuTarget: null, photoItem: null,
+  // 记忆卡：全量只拉一次，搜索/筛选都在内存里做
+  cards: {
+    loaded: false, items: [], query: "", filter: "all", timer: null, pollTimer: null,
+  },
   screening: {
     loaded: false, enabled: false, date: "", data: null, session: null, progress: null,
     scenes: [], rows: [], start: 1, lastKey: "", busy: false, autoTimer: null, pollTimer: null,
@@ -990,6 +1155,7 @@ async function loadDashboard() {
     applyDays(data);
     applyMemories(data.memories);
     applyLlmStatus(data.status);
+    if (data.status && data.status.spirit_name) applySpiritName(data.status.spirit_name);
     return;
   }
   // 聚合入口不可用（插件还没重启）时退回原来的三次请求，页面照样能用
@@ -1126,7 +1292,7 @@ async function loadChapter() {
   if (!data) return;
   $("chapter").innerHTML = data.exists
     ? renderMarkdown(data.markdown)
-    : '<span class="muted">这一天还没有章节，点「生成所选日期」。</span>';
+    : '<span class="muted">这一天还没有对话记录，暂时编不出章节。</span>';
 }
 
 // ── 回忆录（收藏）──────────────────────────────────────────────
@@ -1236,19 +1402,435 @@ async function loadCapsules() {
     section(mine[0] ? mine[0].author_name || "主人" : "主人", mine);
 }
 
+// 解锁日期：年（4 位）→ 自动跳到月（2 位）→ 自动跳到日（2 位）。
+const CAPSULE_DATE_INPUTS = ["capsule-year", "capsule-month", "capsule-day"].map($);
+CAPSULE_DATE_INPUTS.forEach((el, i) => {
+  const limit = i === 0 ? 4 : 2;
+  el.addEventListener("input", () => {
+    el.value = (el.value || "").replace(/\D/g, "").slice(0, limit);
+    if (el.value.length === limit && i < CAPSULE_DATE_INPUTS.length - 1) {
+      CAPSULE_DATE_INPUTS[i + 1].focus();
+    }
+  });
+  el.addEventListener("keydown", (e) => {
+    if (e.key === "Backspace" && !el.value && i > 0) CAPSULE_DATE_INPUTS[i - 1].focus();
+  });
+});
+
+function capsuleDateValue() {
+  const parts = CAPSULE_DATE_INPUTS.map((el) => (el.value || "").replace(/\D/g, ""));
+  if (parts[0].length !== 4 || !parts[1] || !parts[2]) return "";
+  return parts[0] + "-" + parts[1].padStart(2, "0") + "-" + parts[2].padStart(2, "0");
+}
+
 $("btn-capsule-write").onclick = async () => {
   const text = ($("capsule-text").value || "").trim();
-  const date = $("capsule-date").value || "";
+  const date = capsuleDateValue();
   if (!text) { say("胶囊正文不能为空", true); return; }
-  if (!date) { say("请先选择解锁日期", true); return; }
+  if (!date) { say("请填写完整的解锁日期（4 位年份 / 月 / 日）", true); return; }
   const data = await guard("封存时间胶囊", () =>
     callEntry("capsule_write", { text: text, unlock_date: date })
   );
   if (!data) return;
   $("capsule-text").value = "";
+  CAPSULE_DATE_INPUTS.forEach((el) => { el.value = ""; });
   say("时间胶囊已封存，解锁日 " + (data.unlock_day || date));
   await loadCapsules();
 };
+
+// ── 记忆卡（卡片墙 + 右侧抽屉；搜索/筛选都在前端内存里做）──────
+
+const CARD_KIND_LABEL = { chapter: "章节", diary: "日记", neko_diary: "猫娘日记", manual: "手写" };
+let cardDraft = null;
+let cardDirty = false;
+
+function todayText() {
+  const now = new Date();
+  return now.getFullYear() + "-" + String(now.getMonth() + 1).padStart(2, "0") +
+    "-" + String(now.getDate()).padStart(2, "0");
+}
+
+// 全量只拉一次（≤500）；之后切 tab 回来不重复请求，只有生成跑完才刷
+async function loadCards() {
+  const data = await guard("读取记忆卡", async () => {
+    // cards_list 一次只给一种归档状态，两份合起来才是全部（归档 chip 才有东西可看）
+    const [active, archived] = await Promise.all([
+      callEntry("cards_list", { query: "", source: "", pinned: false, archived: false, limit: 500 }),
+      callEntry("cards_list", { query: "", source: "", pinned: false, archived: true, limit: 500 }),
+    ]);
+    const merged = [];
+    const seen = new Set();
+    for (const card of (active.cards || []).concat(archived.cards || [])) {
+      if (seen.has(card.id)) continue;
+      seen.add(card.id);
+      merged.push(card);
+    }
+    return { cards: merged };
+  });
+  if (!data) return;
+  state.cards.items = data.cards || [];
+  state.cards.loaded = true;
+  renderCards();
+}
+
+function cardMatchesFilter(card, filter) {
+  const kind = (card.source || {}).kind || "manual";
+  if (filter === "archived") return Boolean(card.archived);
+  if (card.archived) return false;
+  if (filter === "pinned") return Boolean(card.pinned);
+  if (filter === "all") return true;
+  return kind === filter;
+}
+
+function cardTitleHit(card, needle) {
+  const words = [card.title || ""].concat(card.aliases || []);
+  return words.some((word) => String(word).toLowerCase().includes(needle));
+}
+
+function cardBodyHit(card, needle) {
+  const words = [card.summary || "", card.place || ""].concat(card.tags || []);
+  return words.some((word) => String(word).toLowerCase().includes(needle));
+}
+
+function cardTileHtml(card) {
+  const kind = (card.source || {}).kind || "manual";
+  const when = [card.date || "", card.time_text || ""].filter(Boolean).join(" ");
+  const meta = when + (card.place ? " · " + card.place : "");
+  const tags = (card.tags || []).slice(0, 3)
+    .map((tag) => '<span class="ct-tag">' + escapeHtml(tag) + "</span>").join("");
+  return (
+    '<div class="card-tile' + (card.archived ? " archived" : "") +
+      '" data-card-id="' + escapeHtml(card.id) + '">' +
+      '<div class="ct-head">' +
+      (card.seq ? '<span class="ct-seq" title="对精灵说「记忆卡 ' + card.seq + '」就能叫出这张卡">#' + card.seq + "</span>" : "") +
+      '<span class="ct-title">' + escapeHtml(card.title || "还没写标题") + "</span>" +
+      (card.pinned ? '<span class="ct-pin">📌</span>' : "") + "</div>" +
+      '<div class="ct-meta">' + escapeHtml(meta || "没有时间地点") + "</div>" +
+      '<div class="ct-body">' + escapeHtml(card.summary || "还没写内容") + "</div>" +
+      '<div class="ct-foot">' + tags +
+      '<span class="ct-badge">' + escapeHtml(CARD_KIND_LABEL[kind] || "手写") + "</span>" +
+      (card.status === "draft" ? '<span class="ct-badge draft">草稿</span>' : "") +
+      "</div>" +
+    "</div>"
+  );
+}
+
+function renderCards() {
+  const cards = state.cards.items || [];
+  const active = cards.filter((card) => !card.archived);
+  $("cards-meta").textContent =
+    "共 " + active.length + " 张 · 固定 " + active.filter((card) => card.pinned).length +
+    " · 草稿 " + cards.filter((card) => card.status === "draft").length;
+  const query = state.cards.query || "";
+  const filtered = cards.filter((card) => cardMatchesFilter(card, state.cards.filter));
+  let html = "";
+  if (query) {
+    const needle = query.toLowerCase();
+    const titleHits = filtered.filter((card) => cardTitleHit(card, needle));
+    const bodyHits = filtered.filter((card) => !cardTitleHit(card, needle) && cardBodyHit(card, needle));
+    // 两组分开：先看标题对上的，再看内容里出现的
+    if (titleHits.length || bodyHits.length) {
+      html += '<div class="cards-group">标题命中 ' + titleHits.length + " 张</div>";
+      html += titleHits.length ? titleHits.map(cardTileHtml).join("")
+        : '<div class="hint" style="grid-column:1/-1;margin:0">没有标题命中的卡。</div>';
+      html += '<div class="cards-group">内容命中 ' + bodyHits.length + " 张</div>";
+      html += bodyHits.length ? bodyHits.map(cardTileHtml).join("")
+        : '<div class="hint" style="grid-column:1/-1;margin:0">没有内容命中的卡。</div>';
+    }
+  } else {
+    html = filtered.map(cardTileHtml).join("");
+  }
+  $("cards-wall").innerHTML = html;
+  const empty = $("cards-empty");
+  if (html) { empty.hidden = true; return; }
+  empty.hidden = false;
+  if (query) empty.textContent = "没有找到「" + query + "」。";
+  else if (state.cards.filter === "archived") empty.textContent = "还没有归档的卡。";
+  else if (state.cards.filter !== "all") empty.textContent = "这个来源下还没有卡。";
+  else empty.textContent = "还没有记忆卡。点「✨ 生成」从备忘录里挑几张，或「＋ 新建」手写一张。";
+}
+
+function newCardDraft() {
+  const day = todayText();
+  return {
+    id: "", date: day, time_text: "", place: "", title: "", aliases: [], summary: "",
+    quotes: [], tags: [], source: { kind: "manual", day: day, private: false },
+    status: "ok", pinned: false, archived: false, hits: 0, version: 0,
+  };
+}
+
+function updateCardTitleCount() {
+  $("card-title-count").textContent = $("card-title").value.length + "/20";
+}
+
+function setCardSummaryEdit(editing) {
+  $("card-summary").readOnly = !editing;
+  $("card-edit").textContent = editing ? "完成编辑" : "编辑内容";
+  if (editing) $("card-summary").focus();
+}
+
+function markCardDirty() {
+  cardDirty = true;
+  $("card-dirty").hidden = false;
+}
+
+function fillCardDrawer(card) {
+  $("card-title").value = card.title || "";
+  updateCardTitleCount();
+  $("card-when").textContent = [card.date || "", card.time_text || ""].filter(Boolean).join(" ") || "—";
+  $("card-place").textContent = card.place || "—";
+  $("card-summary").value = card.summary || "";
+  setCardSummaryEdit(false);
+  $("card-tags").value = (card.tags || []).join("，");
+  $("card-pin").textContent = card.pinned ? "📌 取消固定" : "📌 固定";
+  $("card-archive").textContent = card.archived ? "取消归档" : "归档";
+  const source = card.source || {};
+  const kind = source.kind || "manual";
+  const badge = $("card-source");
+  badge.textContent = "来源：" + (CARD_KIND_LABEL[kind] || "手写") + (source.day ? " " + source.day : "");
+  badge.classList.toggle("clickable", kind !== "manual");
+  const quotes = card.quotes || [];
+  const quotesBox = $("card-quotes");
+  if (quotes.length) {
+    quotesBox.hidden = false;
+    quotesBox.innerHTML = '<div class="card-label" style="margin:12px 0 4px">原话</div>' +
+      quotes.map((quote) =>
+        '<div class="card-quote">' + escapeHtml(quote.text || "") +
+        (quote.speaker ? '<span class="who">— ' + escapeHtml(quote.speaker) + "</span>" : "") +
+        "</div>"
+      ).join("");
+  } else {
+    quotesBox.hidden = true;
+    quotesBox.innerHTML = "";
+  }
+  $("card-dirty").hidden = true;
+  cardDirty = false;
+}
+
+function openCardDrawer(id) {
+  const found = id ? (state.cards.items || []).find((card) => card.id === id) : null;
+  cardDraft = found ? JSON.parse(JSON.stringify(found)) : newCardDraft();
+  fillCardDrawer(cardDraft);
+  $("card-overlay").hidden = false;
+  $("card-drawer").hidden = false;
+  if (!found) $("card-title").focus();
+}
+
+// 有未保存的改动先问一句；返回 true 才真的关掉
+async function closeCardDrawer() {
+  if (cardDirty) {
+    const discard = await confirmDialog("放弃未保存的修改？", "这张卡还有没保存的改动，关掉就丢了。", "放弃");
+    if (!discard) return false;
+  }
+  $("card-drawer").hidden = true;
+  $("card-overlay").hidden = true;
+  cardDraft = null;
+  cardDirty = false;
+  return true;
+}
+
+function collectCardDraft() {
+  if (!cardDraft) return null;
+  const card = JSON.parse(JSON.stringify(cardDraft));
+  card.title = ($("card-title").value || "").trim();
+  card.summary = ($("card-summary").value || "").trim();
+  card.tags = ($("card-tags").value || "").split(/[,，、]/)
+    .map((tag) => tag.trim()).filter(Boolean);
+  card.date = card.date || todayText();
+  card.source = card.source || { kind: "manual", day: card.date, private: false };
+  return card;
+}
+
+function applyCardToMemory(card) {
+  const items = state.cards.items;
+  const index = items.findIndex((item) => item.id === card.id);
+  if (index >= 0) items[index] = card;
+  else items.unshift(card);
+  renderCards();
+}
+
+async function saveCardFromDrawer() {
+  const card = collectCardDraft();
+  if (!card) return;
+  if (!card.title) { say("标题不能为空", true); return; }
+  if (!card.summary) { say("「发生了什么」不能为空", true); return; }
+  let data = await guard("保存记忆卡", () => callEntry("cards_save", { card: card, force: false }));
+  if (!data) return;
+  if (!data.saved && data.similar) {
+    // 标题撞车：确认后用 force 再存一次
+    const keep = await confirmDialog("标题有点重复", "已有相似标题「" + data.similar.title + "」，仍然保存？", "仍然保存");
+    if (!keep) return;
+    data = await guard("保存记忆卡", () => callEntry("cards_save", { card: card, force: true }));
+    if (!data) return;
+  }
+  if (!data.saved || !data.card) return;
+  cardDraft = data.card;
+  applyCardToMemory(data.card);
+  fillCardDrawer(data.card);
+  const button = $("card-save");
+  button.textContent = "已保存";
+  setTimeout(() => { button.textContent = "保存"; }, 1000);
+}
+
+async function toggleCardFlag(field) {
+  const card = collectCardDraft();
+  if (!card) return;
+  card[field] = !card[field];
+  const data = await guard(field === "pinned" ? "更新固定状态" : "更新归档状态", () =>
+    callEntry("cards_save", { card: card, force: true })
+  );
+  if (!data || !data.saved || !data.card) return;
+  cardDraft = data.card;
+  applyCardToMemory(data.card);
+  fillCardDrawer(data.card);
+  if (data.card.archived) say("这张卡已归档");
+  else if (field === "pinned") say(data.card.pinned ? "已固定" : "已取消固定");
+  else say("已取消归档");
+}
+
+// 点来源徽标跳回那一天；手写卡没有对应的一天，点了不动
+async function jumpToCardSource() {
+  const card = collectCardDraft();
+  if (!card) return;
+  const source = card.source || {};
+  const kind = source.kind || "manual";
+  if (kind === "manual") return;
+  const day = source.day || card.date || "";
+  const closed = await closeCardDrawer();
+  if (!closed) return;
+  if (day) state.selected = day;
+  renderDays();
+  openTab(kind === "chapter" ? "chapter" : kind === "diary" ? "diary" : "diaries");
+}
+
+function renderCardsProgress(status) {
+  const parts = ["生成进度 " + (status.done || 0) + "/" + (status.total || 0)];
+  if (status.max_cards) parts.push("卡片 " + (status.created || 0) + "/" + status.max_cards + " 张");
+  if (status.ok) parts.push("成功 " + status.ok);
+  if (status.failed) parts.push("失败 " + status.failed);
+  if (status.skipped) parts.push("跳过 " + status.skipped);
+  if (!status.running) parts.push(status.finished_at ? "已结束 " + status.finished_at : "已结束");
+  $("cards-progress-text").textContent = parts.join(" · ");
+  const stopButton = $("cards-stop");
+  stopButton.hidden = !status.running;
+  stopButton.disabled = false;
+  const rows = (status.log || []).slice(-5).reverse();
+  $("cards-progress-log").innerHTML = rows.map((row) => {
+    const kind = row.status === "ok" ? "ok" : row.status === "fail" ? "fail" : "skip";
+    const note = kind === "ok" ? (row.count || 0) + " 张"
+      : escapeHtml(row.reason || (kind === "fail" ? "失败" : "跳过"));
+    return '<div class="cards-log ' + kind + '">' + escapeHtml(row.day || "") + " · " + note + "</div>";
+  }).join("");
+}
+
+function stopCardsPoll() {
+  if (state.cards.pollTimer) {
+    clearInterval(state.cards.pollTimer);
+    state.cards.pollTimer = null;
+  }
+  $("cards-generate").disabled = false;
+}
+
+async function pollCardsStatus() {
+  let status = null;
+  try {
+    status = await callEntry("cards_status", {});
+  } catch (error) {
+    // 生成这边不弹 alert，原因只留在进度区
+    $("cards-progress-text").textContent = "拿不到生成进度：" + error.message;
+    stopCardsPoll();
+    return;
+  }
+  if (!status) return;
+  renderCardsProgress(status);
+  if (status.running) return;
+  stopCardsPoll();
+  await loadCards();  // 跑完再拉一次全量，内存里的卡才是最新的
+}
+
+async function generateCards() {
+  if (state.cards.pollTimer) return;
+  const button = $("cards-generate");
+  button.disabled = true;
+  $("cards-progress").hidden = false;
+  $("cards-progress-text").textContent = "正在挑还没卡的日子…";
+  $("cards-progress-log").innerHTML = "";
+  let data = null;
+  try {
+    data = await callEntry("cards_generate", { days: [], limit: 40, force: false });
+  } catch (error) {
+    $("cards-progress-text").textContent = "没能开始生成：" + error.message;
+    button.disabled = false;
+    return;
+  }
+  if (!data || !data.started) {
+    const reason = (data && data.reason) || "";
+    $("cards-progress-text").textContent =
+      reason === "already_running" ? "已经有一轮在跑了，等它跑完再来。"
+        : reason === "nothing_to_do" ? "没有需要生成的日子：要么都已有卡，要么那天没有备忘录。"
+          : reason === "not_ready" ? "插件还没准备好，稍后再试。"
+            : "没能开始生成" + (reason ? "（" + reason + "）" : "") + "。";
+    button.disabled = false;
+    return;
+  }
+  $("cards-progress-text").textContent = "生成中 0/" + (data.days || []).length;
+  state.cards.pollTimer = setInterval(pollCardsStatus, 3000);
+  pollCardsStatus();
+}
+
+$("cards-search").addEventListener("input", () => {
+  // 连打时每 200ms 才重排一次，不会每按一键就重绘整面墙
+  if (state.cards.timer) clearTimeout(state.cards.timer);
+  state.cards.timer = setTimeout(() => {
+    state.cards.query = ($("cards-search").value || "").trim();
+    renderCards();
+  }, 200);
+});
+
+for (const chip of document.querySelectorAll(".cards-chip")) {
+  chip.onclick = () => {
+    state.cards.filter = chip.dataset.filter;
+    for (const other of document.querySelectorAll(".cards-chip")) {
+      other.classList.toggle("active", other === chip);
+    }
+    renderCards();
+  };
+}
+
+$("cards-wall").onclick = (event) => {
+  const tile = event.target.closest(".card-tile");
+  if (tile) openCardDrawer(tile.dataset.cardId);
+};
+$("cards-new").onclick = () => openCardDrawer("");
+$("cards-generate").onclick = generateCards;
+$("cards-stop").onclick = async () => {
+  const button = $("cards-stop");
+  button.disabled = true;
+  button.textContent = "停止中…";
+  try {
+    await callEntry("cards_stop", {});
+    $("cards-progress-text").textContent = "已请求停止，处理完当前这一天就停";
+  } catch (error) {
+    button.disabled = false;
+    button.textContent = "⏹ 停止";
+    $("cards-progress-text").textContent = "停止失败：" + error.message;
+  }
+};
+$("card-overlay").onclick = () => { closeCardDrawer(); };
+$("card-close").onclick = () => { closeCardDrawer(); };
+$("card-edit").onclick = () => setCardSummaryEdit($("card-summary").readOnly);
+$("card-save").onclick = saveCardFromDrawer;
+$("card-pin").onclick = () => toggleCardFlag("pinned");
+$("card-archive").onclick = () => toggleCardFlag("archived");
+$("card-source").onclick = jumpToCardSource;
+$("card-title").addEventListener("input", () => { updateCardTitleCount(); markCardDirty(); });
+$("card-summary").addEventListener("input", markCardDirty);
+$("card-tags").addEventListener("input", markCardDirty);
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape" || $("card-drawer").hidden) return;
+  if (!$("confirm-overlay").hidden) return;  // 确认弹窗开着时让 Esc 归它管
+  closeCardDrawer();
+});
 
 async function loadDiary() {
   if (!state.selected) return;
@@ -1444,7 +2026,9 @@ function openPhoto(item) {
   state.photoItem = item;
   photoOriginalLoaded = false;
   resetPhotoView();
-  $("photo-title").textContent = item.date + (item.original_name ? " · " + item.original_name : "");
+  $("photo-title").textContent = item.date
+    + (item.index ? " · 第" + item.index + "张" : "")
+    + (item.original_name ? " · " + item.original_name : "");
   $("photo-img").removeAttribute("src");
   $("btn-photo-original").textContent = "查看原图";
   $("photo-overlay").hidden = false;
@@ -1530,6 +2114,13 @@ function renderPhotoGrid(box, items, emptyText) {
     dateTag.className = "date-tag";
     dateTag.textContent = item.date;
     cell.append(img, dateTag);
+    // 左上角序号：同一天内的第 N 张（与 list_images 返回顺序、叙白「第 N 张照片」一致）
+    const idx = Number(item.index || 0) || (items.indexOf(item) + 1);
+    const idxTag = document.createElement("span");
+    idxTag.className = "idx-tag";
+    idxTag.textContent = "第" + idx + "张";
+    idxTag.title = "对叙白说：把 " + item.date + " 第" + idx + "张照片拿出来";
+    cell.appendChild(idxTag);
     if (item.memory) {
       const dot = document.createElement("span");
       dot.className = "memory-dot";
@@ -1549,7 +2140,9 @@ function renderPhotoGrid(box, items, emptyText) {
 // ── 图片右键菜单：跳到当天 / 图片记忆 / 发送给猫娘 / 删除 ──────────
 function openImageMenu(event, item) {
   state.menuTarget = item;
-  $("image-menu-note").textContent = item.date + " · " + (item.original_name || item.filename);
+  $("image-menu-note").textContent = item.date
+    + (item.index ? " · 第" + item.index + "张" : "")
+    + " · " + (item.original_name || item.filename);
   const menu = $("image-menu");
   menu.hidden = false;
   const rect = menu.getBoundingClientRect();
@@ -1662,12 +2255,27 @@ async function loadGallery() {
   renderPhotoGrid(box, items, "还没有照片。到任意章节的图片入口上传吧～");
 }
 
+// 记录精灵名字：跟着插件配置 spirit_name 走（默认「叙白」）
+let spiritName = "叙白";
+function applySpiritName(name) {
+  const clean = String(name || "").trim() || "叙白";
+  spiritName = clean;
+  const btn = $("btn-toolcalls");
+  if (btn) btn.textContent = "🧚 " + clean;
+  const title = $("toolcalls-title");
+  if (title) title.textContent = "🧚 " + clean + " · 工作记录";
+  const sub = $("toolcalls-sub");
+  if (sub) {
+    sub.textContent = clean + "每次帮猫娘做事都记在这里：动作、参数摘要、结果摘要（是否命中/条数/口播预览）、是否成功和耗时。日记等正文不记录。";
+  }
+}
+
 // 叙白的工作记录：只读展示猫娘叫她做了哪些事
 async function loadToolCalls() {
   $("toolcalls-overlay").hidden = false;
   const box = $("toolcalls-list");
   box.innerHTML = '<div class="muted">正在读取…</div>';
-  const data = await guard("问叙白要记录", () => callEntry("tool_calls", { limit: 200 }));
+  const data = await guard("问" + spiritName + "要记录", () => callEntry("tool_calls", { limit: 200 }));
   if (!data) { box.innerHTML = ""; return; }
   const items = data.items || [];
   const okCount = items.filter((item) => item.ok).length;
@@ -1676,7 +2284,7 @@ async function loadToolCalls() {
     + " · 共 " + items.length + " 次（成功 " + okCount + "）"
     + (last ? " · 最近 " + (last.entry || "") : "");
   if (!items.length) {
-    box.innerHTML = '<div class="muted">叙白今天还没被叫过。猫娘说「叙白，帮我翻翻昨天」时，这里就会有记录。</div>';
+    box.innerHTML = '<div class="muted">' + escapeHtml(spiritName) + '今天还没被叫过。猫娘说「' + escapeHtml(spiritName) + '，帮我翻翻昨天」时，这里就会有记录。</div>';
     return;
   }
   box.innerHTML = items.map((item) => {
@@ -1684,18 +2292,38 @@ async function loadToolCalls() {
       ? '<span class="toolcall-badge ok">成功</span>'
       : '<span class="toolcall-badge fail">失败</span>';
     const args = item.args || {};
-    const detail = [args.action, args.date, args.index ? "第" + args.index + "条" : ""]
-      .filter(Boolean).join(" · ");
+    const argText = Object.keys(args).map((key) => {
+      const value = args[key];
+      if (value === null || value === undefined || value === "") return "";
+      const shown = typeof value === "object" ? JSON.stringify(value) : String(value);
+      return key + ": " + shown;
+    }).filter(Boolean).join(" · ");
+    const res = item.result || {};
+    const resBits = [];
+    if (res.found === true) resBits.push("命中");
+    if (res.found === false) resBits.push("未命中");
+    if (res.saved === true) resBits.push("已保存");
+    if (res.count !== undefined) resBits.push("count=" + res.count);
+    if (res.total !== undefined) resBits.push("total=" + res.total);
+    if (res.seq !== undefined) resBits.push("#" + res.seq);
+    if (res.title) resBits.push(res.title);
+    if (res.spoken) resBits.push("“" + res.spoken + "”");
+    ["items_n", "results_n", "cards_n", "matches_n"].forEach((key) => {
+      if (res[key] !== undefined) resBits.push(key.replace("_n", "") + "=" + res[key]);
+    });
+    const resultText = resBits.join(" · ");
     const error = item.error
       ? '<span class="toolcall-error">' + escapeHtml(item.error) + "</span>"
       : "";
     return '<div class="toolcall-row">' + badge
       + '<span class="toolcall-time">' + escapeHtml(item.time || "") + "</span>"
-      + "<span>" + (item.source === "llm" ? "叙白 · " : "宿主 · ")
-      + escapeHtml(item.entry || "")
-      + (detail ? "（" + escapeHtml(detail) + "）" : "") + "</span>"
+      + "<span>" + (item.source === "llm" ? "精灵 · " : (item.source === "chat" ? "口令 · " : "宿主 · "))
+      + escapeHtml(item.entry || "") + "</span>"
       + '<span class="toolcall-time">' + (item.ms || 0) + " ms</span>"
-      + error + "</div>";
+      + error
+      + (argText ? '<span class="toolcall-detail">参数：' + escapeHtml(argText) + "</span>" : "")
+      + (resultText ? '<span class="toolcall-result">结果：' + escapeHtml(resultText) + "</span>" : "")
+      + "</div>";
   }).join("");
 }
 
@@ -2203,6 +2831,7 @@ function openTab(tab) {
   $("view-diaries").hidden = tab !== "diaries";
   $("view-search").hidden = tab !== "search";
   $("view-memo").hidden = tab !== "memo";
+  $("view-cards").hidden = tab !== "cards";
   $("view-memories").hidden = tab !== "memories";
   $("view-capsule").hidden = tab !== "capsule";
   if (tab === "screening") loadScreening(true);
@@ -2211,6 +2840,7 @@ function openTab(tab) {
   if (tab === "diary") loadDiary();
   if (tab === "diaries") loadDiaries();
   if (tab === "memo") loadMemo();
+  if (tab === "cards" && !state.cards.loaded) loadCards();
   if (tab === "memories") loadMemoriesView();
   if (tab === "capsule") loadCapsules();
   if (tab === "chat" && !state.rows.length) loadChat(true);
@@ -2219,6 +2849,8 @@ function openTab(tab) {
 async function doSearch() {
   const query = $("search").value.trim();
   if (!query) return;
+  // 勾了「语义」才走 basic-memory；没勾还是原来的关键词检索（快、不依赖外部命令）
+  if ($("search-semantic").checked) { await semanticSearch(query); return; }
   const data = await guard("搜索「" + query + "」", () =>
     // days: 0 = 用插件配置的检索窗口（默认扫全部已有记录）；写死 14 天会让旧事一件也搜不到
     callEntry("search_chat", { query: query, limit: 50, days: 0 })
@@ -2247,6 +2879,98 @@ async function doSearch() {
         const row = document.querySelectorAll("#rows tr")[hit.index - 1];
         if (row) { row.classList.add("hit"); row.scrollIntoView({ block: "center" }); }
       });
+    };
+    list.appendChild(item);
+  }
+}
+
+// ── 语义检索（basic-memory 旁挂；只在点搜索/同步时才起子进程）──────
+function renderSemanticMeta(status) {
+  const box = $("semantic-meta");
+  if (!box) return;
+  if (!status) { box.textContent = ""; return; }
+  const parts = [];
+  if (status.notes) parts.push("库里 " + status.notes + " 篇笔记");
+  if (!status.semantic_index_enabled) {
+    parts.push("basic-memory 还没开语义检索：bm config set semantic_search_enabled true");
+  }
+  if (status.reason === "cli_not_found") parts.push("找不到 basic-memory 命令");
+  if (status.reason === "vault_not_found") parts.push("找不到知识库目录");
+  if (status.indexing) parts.push("正在导出并重建索引…");
+  const last = status.last || {};
+  if (!status.indexing && last.finished_at) {
+    const why = last.error || (last.reindex && last.reindex.detail) || (last.reindex && last.reindex.reason) || "";
+    parts.push("上次同步 " + last.finished_at + (last.ok ? "" : "（失败：" + why + "）"));
+  }
+  box.textContent = parts.join(" · ");
+}
+
+function stopSemanticWatch() {
+  if (state.semanticTimer) { clearInterval(state.semanticTimer); state.semanticTimer = null; }
+}
+
+function watchSemantic() {
+  stopSemanticWatch();
+  state.semanticTimer = setInterval(async () => {
+    let status = null;
+    try { status = await callEntry("semantic_status", {}); } catch (error) { return; }
+    if (!status) return;
+    state.semantic = status;
+    renderSemanticMeta(status);
+    if (!status.indexing) stopSemanticWatch();
+  }, 3000);
+}
+
+async function refreshSemantic() {
+  let status = null;
+  try { status = await callEntry("semantic_status", {}); } catch (error) { return null; }
+  if (!status) return null;
+  state.semantic = status;
+  const usable = status.enabled && status.available;
+  // 没开就整块藏起来：不占位置、也不让人以为能点
+  $("semantic-toggle").hidden = !usable;
+  $("semantic-bar").hidden = !status.enabled;
+  if (!usable) $("search-semantic").checked = false;
+  renderSemanticMeta(status);
+  if (status.indexing) watchSemantic();
+  return status;
+}
+
+async function semanticSearch(query) {
+  const data = await guard("语义检索「" + query + "」", () =>
+    callEntry("semantic_search", { query: query, limit: 0 })
+  );
+  if (!data) return;
+  openTab("search");
+  const list = $("results");
+  list.innerHTML = "";
+  if (!data.available) {
+    list.innerHTML = '<li class="muted">语义检索用不了（' + escapeHtml(data.reason || "未知原因") +
+      "），先确认 basic-memory 装好、配置里的路径对。</li>";
+    return;
+  }
+  if (!data.ok) {
+    list.innerHTML = '<li class="muted">这次没查成（' + escapeHtml(data.reason || "error") + "）" +
+      (data.detail ? "：" + escapeHtml(data.detail) : "") + "</li>";
+    return;
+  }
+  if (!data.count) {
+    list.innerHTML = '<li class="muted">按意思也没找到「' + escapeHtml(query) + "」，试试点「同步索引」。</li>";
+    return;
+  }
+  const tabs = { chapter: "chapter", diary: "diary", memo: "memo", cat_diary: "diaries" };
+  for (const hit of data.results) {
+    const item = document.createElement("li");
+    item.innerHTML =
+      '<span class="tag">' + escapeHtml(hit.kind_label || "章节") + "</span>" +
+      escapeHtml(hit.date) + "　" + escapeHtml(hit.title || "") +
+      "<br>" + escapeHtml(hit.snippet || "");
+    item.onclick = () => {
+      state.selected = hit.date;
+      renderDays();
+      const tab = tabs[hit.kind] || "chapter";
+      openTab(tab);
+      if (tab === "chat") { state.rows = []; loadChat(true); }
     };
     list.appendChild(item);
   }
@@ -2555,6 +3279,21 @@ $("btn-fetch-memo").onclick = async () => {
   await loadMemo();
 };
 $("btn-search").onclick = doSearch;
+$("btn-semantic-sync").onclick = async () => {
+  const button = $("btn-semantic-sync");
+  button.disabled = true;
+  try {
+    const data = await guard("同步语义索引", () => callEntry("semantic_sync", { full: false }));
+    if (data && data.started) {
+      $("semantic-meta").textContent = "已开始导出并重建索引，第一次要下载中文向量模型，耐心等一会儿…";
+      watchSemantic();
+    } else if (data && data.reason) {
+      renderSemanticMeta(state.semantic);
+    }
+  } finally {
+    button.disabled = false;
+  }
+};
 $("btn-reload-diaries").onclick = () => loadDiaries();
 $("btn-diary-search").onclick = searchDiaries;
 $("diary-search").addEventListener("keydown", (event) => { if (event.key === "Enter") searchDiaries(); });
@@ -2794,7 +3533,7 @@ $("btn-fetch-models").onclick = async () => {
 const CONFIG_GROUPS = [
   {
     title: "基本",
-    keys: ["master_name", "catgirl_name", "diary_language", "diary_engine",
+    keys: ["master_name", "catgirl_name", "spirit_name", "spirit_tier", "diary_language", "diary_engine",
       "diary_style", "diary_word_limit", "scene_gap_minutes"],
   },
   {
@@ -2827,7 +3566,7 @@ const CONFIG_GROUPS = [
   {
     title: "采集与存档",
     keys: ["capture_all_sources", "read_host_memory_store", "memory_store_limit",
-      "memory_store_character", "live_refresh_seconds", "finalize_enabled",
+      "memory_store_character", "finalize_enabled",
       "raw_dir", "chapters_dir", "diary_dir"],
   },
   { title: "隐私", keys: ["redact"] },
@@ -2996,6 +3735,7 @@ $("btn-config-save").onclick = async () => {
   const catalogOn = Boolean(values.catalog_enabled);
   say("插件配置已保存（" + (data.changed || []).length + " 项），已立即生效" +
     (catalogOn ? "，拾光窗口正在打开" : ""));
+  if (values.spirit_name !== undefined) applySpiritName(values.spirit_name);
   loadLlmStatus();
 };
 
@@ -3013,6 +3753,8 @@ $("btn-config-save").onclick = async () => {
   await loadDashboard();
   if (state.selected) { openTab("chat"); }
   else { say("还没有任何记录：先点「立即补录」，或去和猫娘说几句话。"); }
+  // 语义检索是可选功能：没开就不发请求，开了才多问一次状态
+  refreshSemantic();
 })();
 </script>
 </body>

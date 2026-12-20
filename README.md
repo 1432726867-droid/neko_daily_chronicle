@@ -1,13 +1,15 @@
 # 对话编年史 · neko_daily_chronicle
 
-把 N.E.K.O 里每天的对话**完整留下来**：按日期编成小说式的**章节**，并为每个章节另外写一篇**日记**。
+赋予猫娘一只**记录精灵「叙白」**，把属于你和猫娘的记忆留下来：照片、记忆卡、日记一样不落。
 
-* 原始记录只追加、不覆盖 —— 换模型、改排版、修 bug 都不会丢掉已经记下的对话；
-* 章节保留当天原话，程序只补时间与场景说明，不做二次创作；
-* 日记优先交给语言模型写；模型不可用时自动降级成本地统计摘要，记录不中断。
+* 每天对话**完整留存**（`raw/` 只追加、不覆盖），按日期编成小说式**章节**；
+* 照片按天进图集，可写「图片记忆」、随时叫叙白发到聊天里；
+* 记忆卡把值得单独记住的事做成卡片，可固定、可归档、可让叙白按序号念出来；
+* 日记分两份：插件生成的**每日日记**（「爱妻日记」）和猫娘**自己写**的日记；
+* 另有时间胶囊、放映厅、拾光对话目录、语义检索等围着同一份原始记录的功能。
 
 插件按 [N.E.K.O 插件开发文档](https://project-neko.online/zh-CN/plugins/) 编写，
-使用 `NekoPluginBase` + `@message` / `@timer_interval` / `@plugin_entry` / `@llm_tool` / Hosted TSX UI。
+使用 `NekoPluginBase` + `@message` / `@timer_interval` / `@plugin_entry` / `@llm_tool` + 静态浏览页 UI。
 
 ---
 
@@ -133,15 +135,10 @@ python tools/package_plugin.py
 
 ## 面板与入口
 
-### Hosted UI 面板（`ui/panel.tsx`）
+界面只有一个：静态浏览页 `static/index.html`（见下）。0.2.0 起已移除 Hosted UI 面板
+（原 `ui/panel.tsx`），插件管理器里只有「对话编年史 · 浏览」一个标签。
 
-* 顶部四张统计卡：记录天数 / 已生成章节 / 已生成日记 / 今天句数；
-* 一条状态提示：当前用的是语言模型还是本地摘要，以及原因；
-* 日期表格：每天句数、心情、是否已有章节与日记，每行一个「查看这一天」按钮；
-* 下方显示所选日期的章节正文与日记正文（过长时提示打开 Markdown 文件）；
-* 两个卡片显示文件位置与模型状态（含宿主配置文件路径、是否已配置密钥）。
-
-### 运行时入口（Agent / 插件管理器可直接调用）
+### 运行时入口（浏览页 / 其他插件可直接调用；默认对宿主 Agent 隐藏）
 
 | 入口 | 作用 |
 | --- | --- |
@@ -155,7 +152,6 @@ python tools/package_plugin.py
 | `list_days` | 列出已有日期及其章节/日记状态 |
 | `read_chapter` / `read_diary` | 读取某天正文（默认不塞进模型上下文，只回元信息） |
 | `read_day` | 读某天的对话原文，带序号（`date`、`start`、`count`） |
-| `get_turn` | 按序号取某一条原文（`index`、`date`） |
 | `recent` | 最近的几条原文（`count`、`date`） |
 | `search_chat` | 在**对话原文**里检索，返回日期/序号/片段（`query`、`limit`、`days`） |
 | `search` | 在章节与日记里做全文检索 |
@@ -198,8 +194,8 @@ http://127.0.0.1:48916/plugin/neko_daily_chronicle/ui/
 | `chronicle`（`action=read_capsule`） | 带日期打开那天到期的胶囊；不带日期列出全部 |
 | `chronicle`（`action=get_turn`） | 按日期+序号取一条对话原文 |
 
-为了节省 token，只注册这 1 个工具（按 `action` 分发）；检索、统计、拾光、放映厅等能力
-仍保留为插件入口，由面板或宿主 Agent 调用。
+为了节省 token，只注册这 1 个工具（按 `action` 分发）；检索、统计、拾光、放映厅、照片等能力
+放在插件入口层，由浏览页或其他插件调用（入口都标了 `agent_hidden`，不参与宿主 Agent 自动分派）。
 
 想看猫娘到底有没有用过它：浏览页顶部的「🧚 叙白」会列出叙白每次帮忙的动作、成败与耗时
 （只记元信息，不记正文）。
@@ -210,7 +206,7 @@ http://127.0.0.1:48916/plugin/neko_daily_chronicle/ui/
 
 浏览页的「对话记录」表格里，每行的**序号前有一个勾选框**：勾选 = 收藏进回忆录，
 取消勾选 = 移出。收藏清单存到 ``data/memories.json``（内部状态，不生成可读文档）。
-面板里也有一块「回忆录」卡片，直接列出收藏，点某条会跳到那天的对话并高亮它。
+浏览页的「⭐ 回忆录」页签直接列出收藏，点某条会跳到那天的对话并高亮它。
 想让她把某条收藏念给你听，直接说"把 2026-10-06 第 12 条念给我听"（走 ``chronicle`` 的 ``action=get_turn``）。
 
 ### 日记（第一人称 + 立即生成按钮）
@@ -249,7 +245,6 @@ http://127.0.0.1:48916/plugin/neko_daily_chronicle/ui/
 | 模型端点 / API Key | — | 统一在浏览页「模型配置」按钮里维护，不再作为配置项重复出现 |
 | `capture_all_sources` | `false` | 是否连系统/工具消息一起收 |
 | `poll_memory_limit` / `poll_conversation_limit` | `50` / `200` | 每次向总线要多少条 |
-| `live_refresh_seconds` | `300` | 多久刷新"今天"的章节 |
 | `compile_on_startup` / `startup_backfill_days` | `true` / `3` | 启动时结算与回补 |
 | `finalize_enabled` | `true` | 过 0 点后台自动结算（先整理昨日备忘录，再写前一天的每日日记；不发聊天提示） |
 | `master_name` / `catgirl_name` | `主人` / `猫娘` | 章节与日记里的显示名 |
@@ -291,7 +286,7 @@ N.E.K.O 的插件 SDK **没有**"让宿主模型帮我生成一段文字"的接�
 ## 测试与自检
 
 ```bash
-# 单元测试 + 端到端冒烟测试（182 个，全部只用标准库）
+# 单元测试 + 端到端冒烟测试（254 个，全部只用标准库）
 python -m unittest discover -s tests -t . -v
 
 # i18n key 与代码引用是否对得上
@@ -349,15 +344,15 @@ python tools/make_demo.py
   （`harvest_tick` 60s / `finalize_tick` 600s）、`capture_chat` 消息处理器、
   7 个 LLM 工具（现合并为 1 个 `chronicle`，按 `action` 分发读/写日记、胶囊与按序号取原文）
   与 Hosted UI context `dashboard`；
-* 面板、说明页与**静态浏览页**都被宿主接受：`ui/panel.tsx` 编译通过，`warnings` 为空，
+* 说明页与**静态浏览页**都被宿主接受：`warnings` 为空，
   `ui-info` 报告 `has_ui: true`、`ui_path: /plugin/neko_daily_chronicle/ui/`（该地址返回 200，
   含勾选框与回忆录页签）；
-* 作者已改为「随遇」、版本 0.2.0（打包 `payload_hash_verified=True`）；
+* 作者已改为「随遇」、版本 0.3.0（打包 `payload_hash_verified=True`）；
 * 真实采集已经工作：`raw/2026-10-06.jsonl` 里双方对话都在（抓到过 267 句），
   当天章节自动生成到 `chapters/2026-10-06.md`，编号与读取接口口径一致；
 * **回忆录**：`toggle_memory`/`memories` 入口在真机验证通过（收藏/取消/越界报错）；
 * **立即生成日记**：`generate_diary` 生成 356 字的猫娘第一人称日记（本地引擎、≤400 字）；
-* 182 个测试在本地 Python 3.12 下全部通过（含用替身 SDK 跑通整条入口链路的冒烟测试）。
+* 291 个测试在本地 Python 3.12 下全部通过（含用替身 SDK 跑通整条入口链路的冒烟测试）。
 
 ### 消息总线的角色信息（重要）
 
@@ -437,13 +432,14 @@ neko_daily_chronicle/
 │   ├── reader.py               # 序号、按号取用、跨天检索（章节/界面/工具共用）
 │   ├── store.py                # JSONL 追加、去重、原子写、检索、目录页
 │   └── llm.py                  # 宿主配置定位 + 模型端点解析 + 直连
-├── ui/panel.tsx                # Hosted UI 面板
-├── static/index.html           # 静态浏览页（/plugin/neko_daily_chronicle/ui/）
-├── docs/quickstart.md          # 面板里的「使用说明」
-├── i18n/zh-CN.json, en.json    # 界面文案
+├── static/index.html           # 静态浏览页（/plugin/neko_daily_chronicle/ui/，唯一的界面）
+├── docs/quickstart.md          # 插件管理器里的「使用说明」
+├── i18n/zh-CN.json, en.json    # 入口名与字段名的中英文
 ├── dist/                       # 打包产物（由 tools/package_plugin.py 生成；dist/archive/ 存旧版本备份）
-├── tests/                      # 182 个测试
-├── tools/                      # check_i18n / check_plugin / make_demo / package_plugin
+├── tests/                      # 单元 + 入口冒烟测试
+├── tools/                      # check_i18n / check_plugin / make_demo / package_plugin / symbols
+├── AGENTS.md                   # 给 AI 的 30 秒入口
+├── KNOWLEDGE.md                # 需求 → 文件 → 符号 的索引
 └── examples/                   # 由真实代码生成的示例章节与日记
 ```
 

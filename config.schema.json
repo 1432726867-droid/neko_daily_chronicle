@@ -100,6 +100,187 @@
             "en": "Multiple trigger phrases separated by commas, e.g. \"我说过,我提过,是不是说过,之前说过\". They only appear in the prompt as hints for the model and do not affect functionality."
           }
         },
+        "chapter_use_suggested_title": {
+          "type": "boolean",
+          "title": "使用模型给出的章节标题",
+          "default": true,
+          "description": "整理备忘录时顺带让模型起一个 8~16 字的章节标题；你手写的标题仍然优先。",
+          "x-title-i18n": {
+            "zh-CN": "使用模型给出的章节标题",
+            "en": "Use model-suggested chapter titles"
+          },
+          "x-description-i18n": {
+            "zh-CN": "整理备忘录时顺带让模型起一个 8~16 字的章节标题；你手写的标题仍然优先。",
+            "en": "Let the model suggest an 8-16 char chapter title during memo tidying; manual titles still win."
+          }
+        },
+        "cards_run_limit": {
+          "type": "integer",
+          "title": "一次生成记忆卡上限",
+          "default": 5,
+          "minimum": 1,
+          "maximum": 50,
+          "description": "手动点「生成」时，本轮最多落库多少张卡；达到上限就停，剩下的下次再生成。",
+          "x-title-i18n": {
+            "zh-CN": "一次生成记忆卡上限",
+            "en": "Max cards per generation run"
+          },
+          "x-description-i18n": {
+            "zh-CN": "手动点「生成」时，本轮最多落库多少张卡；达到上限就停，剩下的下次再生成。",
+            "en": "How many cards one manual generation run may save; the rest wait for the next run."
+          }
+        },
+        "cards_daily_min": {
+          "type": "integer",
+          "title": "每日自动生成下限",
+          "default": 1,
+          "minimum": 0,
+          "maximum": 10,
+          "description": "每天整理昨日备忘录时顺带生成的最少张数；0 表示不强制下限。",
+          "x-title-i18n": {
+            "zh-CN": "每日自动生成下限",
+            "en": "Daily auto cards minimum"
+          },
+          "x-description-i18n": {
+            "zh-CN": "每天整理昨日备忘录时顺带生成的最少张数；0 表示不强制下限。",
+            "en": "Minimum cards produced during the daily tidy of yesterday's memo; 0 means no floor."
+          }
+        },
+        "cards_daily_max": {
+          "type": "integer",
+          "title": "每日自动生成上限",
+          "default": 2,
+          "minimum": 1,
+          "maximum": 10,
+          "description": "每天整理昨日备忘录时最多生成几张卡，默认 2 张，避免一天堆太多。",
+          "x-title-i18n": {
+            "zh-CN": "每日自动生成上限",
+            "en": "Daily auto cards maximum"
+          },
+          "x-description-i18n": {
+            "zh-CN": "每天整理昨日备忘录时最多生成几张卡，默认 2 张，避免一天堆太多。",
+            "en": "Maximum cards produced by the daily tidy, default 2, to avoid piling up too many in one day."
+          }
+        },
+        "semantic_enabled": {
+          "type": "boolean",
+          "title": "启用 Basic Memory 语义检索",
+          "default": false,
+          "description": "开启后浏览页会出现「语义」检索入口：按意思找章节/日记，不要求出现原字。只在点搜索/同步时才起一次 bm 子进程，平时不常驻。",
+          "x-title-i18n": {
+            "zh-CN": "启用 Basic Memory 语义检索",
+            "en": "Enable Basic Memory semantic search"
+          },
+          "x-description-i18n": {
+            "zh-CN": "开启后浏览页会出现「语义」检索入口：按意思找章节/日记，不要求出现原字。只在点搜索/同步时才起一次 bm 子进程，平时不常驻。",
+            "en": "Shows a semantic entry on the browse page. bm runs only when you search or sync, no resident process."
+          }
+        },
+        "semantic_cli": {
+          "type": "string",
+          "title": "basic-memory 命令",
+          "default": "",
+          "description": "留空自动找 PATH 里的 basic-memory / bm。",
+          "x-title-i18n": {
+            "zh-CN": "basic-memory 命令",
+            "en": "basic-memory command"
+          },
+          "x-description-i18n": {
+            "zh-CN": "留空自动找 PATH 里的 basic-memory / bm。",
+            "en": "Empty = auto-detect basic-memory / bm on PATH."
+          }
+        },
+        "semantic_vault": {
+          "type": "string",
+          "title": "知识库目录",
+          "default": "",
+          "description": "留空则用 basic-memory 配置里的默认项目路径。",
+          "x-title-i18n": {
+            "zh-CN": "知识库目录",
+            "en": "Vault directory"
+          },
+          "x-description-i18n": {
+            "zh-CN": "留空则用 basic-memory 配置里的默认项目路径。",
+            "en": "Empty = use the default project path from basic-memory config."
+          }
+        },
+        "semantic_project": {
+          "type": "string",
+          "title": "basic-memory 项目名",
+          "default": "",
+          "description": "留空则用 basic-memory 配置里的默认项目。",
+          "x-title-i18n": {
+            "zh-CN": "basic-memory 项目名",
+            "en": "basic-memory project"
+          },
+          "x-description-i18n": {
+            "zh-CN": "留空则用 basic-memory 配置里的默认项目。",
+            "en": "Empty = use the default project."
+          }
+        },
+        "semantic_mode": {
+          "type": "string",
+          "enum": [
+            "hybrid",
+            "vector",
+            "keyword"
+          ],
+          "title": "语义检索方式",
+          "default": "hybrid",
+          "description": "hybrid：关键词 + 向量混合（默认）；vector：纯向量；keyword：纯关键词。",
+          "x-title-i18n": {
+            "zh-CN": "语义检索方式",
+            "en": "Semantic search mode"
+          },
+          "x-description-i18n": {
+            "zh-CN": "hybrid：关键词 + 向量混合（默认）；vector：纯向量；keyword：纯关键词。",
+            "en": "hybrid: keyword + vector (default); vector: vector only; keyword: keyword only."
+          }
+        },
+        "semantic_timeout": {
+          "type": "number",
+          "minimum": 5,
+          "maximum": 600,
+          "title": "单次语义检索超时（秒）",
+          "default": 45,
+          "x-title-i18n": {
+            "zh-CN": "单次语义检索超时（秒）",
+            "en": "Semantic search timeout (s)"
+          }
+        },
+        "semantic_sync_timeout": {
+          "type": "number",
+          "minimum": 60,
+          "maximum": 3600,
+          "title": "重建索引超时（秒）",
+          "default": 900,
+          "x-title-i18n": {
+            "zh-CN": "重建索引超时（秒）",
+            "en": "Reindex timeout (s)"
+          }
+        },
+        "semantic_page_size": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 200,
+          "title": "语义检索返回条数",
+          "default": 20,
+          "x-title-i18n": {
+            "zh-CN": "语义检索返回条数",
+            "en": "Semantic result limit"
+          }
+        },
+        "semantic_snippet_limit": {
+          "type": "integer",
+          "minimum": 40,
+          "maximum": 2000,
+          "title": "语义命中片段长度",
+          "default": 160,
+          "x-title-i18n": {
+            "zh-CN": "语义命中片段长度",
+            "en": "Semantic snippet length"
+          }
+        },
         "cat_diary_enabled": {
           "type": "boolean",
           "title": "是否允许猫娘自己写日记",
@@ -495,6 +676,20 @@
             "en": "When on, the catgirl's diaries marked private also appear in the browse page's \"Catgirl diary\" tab and the plugin panel; when off they stay with the catgirl only (her own read/write access is unaffected)."
           }
         },
+        "cat_diary_nudge_enabled": {
+          "type": "boolean",
+          "title": "断更催写日记",
+          "description": "开启后，猫娘连着几天没写日记时，叙白会轻声提醒一次（只进她的上下文，不出现在聊天里）。默认关闭：写不写由她自己决定。",
+          "default": false,
+          "x-title-i18n": {
+            "zh-CN": "断更催写日记",
+            "en": "Nudge when diary is idle"
+          },
+          "x-description-i18n": {
+            "zh-CN": "开启后，猫娘连着几天没写日记时，叙白会轻声提醒一次（只进她的上下文，不出现在聊天里）。默认关闭：写不写由她自己决定。",
+            "en": "When on, if the catgirl has not written a diary for several days, Xubai whispers one reminder into her context only (never shown in chat). Off by default: whether to write is her call."
+          }
+        },
         "diary_engine": {
           "type": "string",
           "enum": [
@@ -578,6 +773,49 @@
             "en": "Name for the character"
           }
         },
+        "spirit_name": {
+          "type": "string",
+          "title": "记录精灵名字",
+          "default": "叙白",
+          "description": "插件里那个记录精灵的名字（默认「叙白」）。改完后她的说话前缀、点名触发、记忆卡调用口令，以及猫娘那边的 chronicle 入口描述都会同步更新。",
+          "x-title-i18n": {
+            "zh-CN": "记录精灵名字",
+            "en": "Chronicle spirit name"
+          },
+          "x-description-i18n": {
+            "zh-CN": "插件里那个记录精灵的名字（默认「叙白」）。改完后她的说话前缀、点名触发、记忆卡调用口令，以及猫娘那边的 chronicle 入口描述都会同步更新。",
+            "en": "Name of the chronicle spirit (default 叙白). Her speech prefix, name trigger, memory-card call phrase and the catgirl's chronicle tool description follow it."
+          }
+        },
+        "spirit_auto_reply": {
+          "type": "boolean",
+          "title": "是否回应叙白",
+          "default": false,
+          "description": "打开后，叙白开口时猫娘会主动接话；默认关闭，叙白说的话只挂进上下文，等主人下一次说话时一起带进去。",
+          "x-title-i18n": {
+            "zh-CN": "是否回应叙白",
+            "en": "Respond to the chronicle spirit"
+          },
+          "x-description-i18n": {
+            "zh-CN": "打开后，叙白开口时猫娘会主动接话；默认关闭，叙白说的话只挂进上下文，等主人下一次说话时一起带进去。",
+            "en": "When on, the catgirl actively replies whenever the spirit speaks. Off by default: the spirit's words wait in context for the master's next message."
+          }
+        },
+        "spirit_tier": {
+          "type": "integer",
+          "enum": [1, 2, 3],
+          "title": "叙白与猫娘档位",
+          "default": 2,
+          "description": "1=叙白模式（最省）：翻记录/拿照片/记忆卡/读胶囊都只由叙白开口，猫娘只留写日记、封胶囊；2=混合（默认）：口令直出和猫娘自己调工具都能用，先到先得、同一件事不重复，工具描述只留精简人设；3=猫娘模式：叙白不抢答也不露面，全靠猫娘自己调用工具，描述里只讲工具能做什么。",
+          "x-title-i18n": {
+            "zh-CN": "叙白与猫娘档位",
+            "en": "Spirit / catgirl tier"
+          },
+          "x-description-i18n": {
+            "zh-CN": "1=叙白模式（最省）：翻记录/拿照片/记忆卡/读胶囊都只由叙白开口，猫娘只留写日记、封胶囊；2=混合（默认）：口令直出和猫娘自己调工具都能用，先到先得、同一件事不重复，工具描述只留精简人设；3=猫娘模式：叙白不抢答也不露面，全靠猫娘自己调用工具，描述里只讲工具能做什么。",
+            "en": "1 = spirit mode (lightest): the spirit answers all recall/photo/memory-card/capsule reads itself, the catgirl keeps only diary/capsule writes; 2 = mixed (default): both direct spirit replies and catgirl tool calls work, first-come-first-served without duplicates, with a compact persona-only tool description; 3 = catgirl mode: the spirit stays silent and hidden, the catgirl does everything via the tool, whose description only describes what the tool can do."
+          }
+        },
         "diary_word_limit": {
           "type": "integer",
           "minimum": 80,
@@ -587,6 +825,33 @@
           "x-title-i18n": {
             "zh-CN": "日记正文字数上限",
             "en": "Diary body word limit"
+          }
+        },
+        "diary_segments": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4,
+          "title": "日记分段数",
+          "description": "1 = 整篇一次生成；2~4 = 先出时间线骨架，再逐段写。各段共用同一份素材前缀，模型走前缀缓存命中，连续调用成本很低，也不容易一次超时丢整天。",
+          "default": 3,
+          "x-title-i18n": {
+            "zh-CN": "日记分段数",
+            "en": "Diary segments"
+          },
+          "x-description-i18n": {
+            "zh-CN": "1 = 整篇一次生成；2~4 = 先出时间线骨架，再逐段写。各段共用同一份素材前缀，模型走前缀缓存命中，连续调用成本很低，也不容易一次超时丢整天。",
+            "en": "1 = one shot; 2-4 = outline first, then write segment by segment sharing the same cached material prefix, so extra calls are cheap and a single timeout no longer loses the whole day."
+          }
+        },
+        "diary_segment_chars": {
+          "type": "integer",
+          "minimum": 80,
+          "maximum": 800,
+          "title": "每段日记字数",
+          "default": 220,
+          "x-title-i18n": {
+            "zh-CN": "每段日记字数",
+            "en": "Chars per diary segment"
           }
         },
         "keyword_top_n": {
@@ -616,7 +881,7 @@
           "minimum": 1,
           "maximum": 600,
           "title": "模型请求超时（秒）",
-          "default": 60,
+          "default": 150,
           "x-title-i18n": {
             "zh-CN": "模型请求超时（秒）",
             "en": "Model timeout (seconds)"
@@ -644,17 +909,6 @@
           "x-description-i18n": {
             "zh-CN": "默认只记录用户与角色的话；打开后系统/工具消息也会进章节。",
             "en": "By default only user and character lines are recorded."
-          }
-        },
-        "live_refresh_seconds": {
-          "type": "integer",
-          "minimum": 30,
-          "maximum": 86400,
-          "title": "刷新当天章节的间隔（秒）",
-          "default": 300,
-          "x-title-i18n": {
-            "zh-CN": "刷新当天章节的间隔（秒）",
-            "en": "Today's chapter refresh interval (seconds)"
           }
         },
         "read_host_memory_store": {

@@ -288,7 +288,6 @@ class PluginSmokeTests(unittest.TestCase):
         self.config_payload = {
             "chronicle": {
                 "diary_engine": "auto",
-                "live_refresh_seconds": 30,
                 "compile_on_startup": False,
             }
         }
@@ -333,7 +332,6 @@ class PluginSmokeTests(unittest.TestCase):
             "entry_search",
             "entry_capture",
             "entry_select_day",
-            "panel_context",
             "tool_read_diary",
             "tool_love_diary",
             "tool_list_days",
@@ -485,7 +483,7 @@ class PluginSmokeTests(unittest.TestCase):
 
     # ── 入口 / 工具 / 面板 ──────────────────────────────────────────
 
-    def test_entries_and_panel_context(self):
+    def test_entries_and_read_chapter(self):
         self._boot()
         self.plugin.on_chat_message(text="记得明天买猫粮", sender="主人")
         asyncio.run(self.plugin.entry_capture(text="手动补一句", role="assistant", speaker="猫娘"))
@@ -514,14 +512,6 @@ class PluginSmokeTests(unittest.TestCase):
 
         selected = asyncio.run(self.plugin.entry_select_day(date=today()))
         self.assertEqual(selected.value["selected"], today())
-
-        context = asyncio.run(self.plugin.panel_context())
-        self.assertTrue(context["ready"])
-        self.assertEqual(context["selected"], today())
-        self.assertTrue(context["chapter_text"])
-        self.assertEqual(context["days"][0]["date"], today())
-        self.assertIn("config", context)
-        self.assertTrue(context["paths"]["root"])
 
     def test_time_capsule_entries(self):
         self._boot()
@@ -589,6 +579,11 @@ class PluginSmokeTests(unittest.TestCase):
 
     def test_diary_nudge_once_a_day(self):
         self._boot()
+        # 默认关闭：断更也不催
+        self.assertEqual(self.plugin._maybe_nudge_diary(), "nudge_disabled")
+        self.assertEqual(len(self.plugin.pushed), 0)
+        # 显式打开后才会催，且一天一次
+        self.plugin.cfg.cat_diary_nudge_enabled = True
         self.assertEqual(self.plugin._maybe_nudge_diary(), "nudged")
         self.assertEqual(len(self.plugin.pushed), 1)
         self.assertIn("叙白", self.plugin.pushed[-1]["parts"][0]["text"])
@@ -603,9 +598,157 @@ class PluginSmokeTests(unittest.TestCase):
 
     def test_xubai_mention_pushes_hint(self):
         self._boot()
-        self.plugin.on_chat_message(text="叙白，帮我翻翻11月26号第9条", sender="主人")
+        # 只点名、没命中任何 L0 规则 → 推一句极短提示（不再推长操作指南）
+        self.plugin.on_chat_message(text="叙白，你在吗", sender="主人")
         texts = [p["parts"][0]["text"] for p in self.plugin.pushed]
-        self.assertTrue(any("chronicle" in text for text in texts))
+        self.assertTrue(any(t.startswith("叙白（") and "唔……谁吵醒本小精灵" in t for t in texts))
+        self.assertFalse(any("chronicle" in text for text in texts))
+        # 命中了 L0（精确引用）→ 不再推点名提示
+        before = len(self.plugin.pushed)
+        self.plugin.on_chat_message(text="叙白，帮我翻翻11月26号第9条", sender="主人")
+        new_texts = [p["parts"][0]["text"] for p in self.plugin.pushed[before:]]
+        self.assertTrue(new_texts)
+        self.assertFalse(any("我在。" in t for t in new_texts))
+
+    def test_xubai_speaks_once_per_turn(self):
+        self._boot()
+        self.plugin.on_chat_message(text="今天好累呀", sender="主人")
+        self.assertTrue(self.plugin._xubai_say("第一句", level="speak"))
+        self.assertEqual(self.plugin.pushed[-1]["ai_behavior"], "respond")
+        # 同一回合第二次出声会被降级成 read，不会再起一轮
+        self.assertTrue(self.plugin._xubai_say("第二句", level="speak"))
+        self.assertEqual(self.plugin.pushed[-1]["ai_behavior"], "read")
+        # 主人下一条消息之后，又能出声一次
+        self.plugin.on_chat_message(text="我又来了", sender="主人")
+        self.assertTrue(self.plugin._xubai_say("第三句", level="speak"))
+        self.assertEqual(self.plugin.pushed[-1]["ai_behavior"], "respond")
+
+    def test_look_action_finds_things_and_never_errors(self):
+        self._boot()
+        for text in ("我们去看油菜花吧", "风把花瓣吹起来了"):
+            self.plugin.on_chat_message(text=text, sender="主人")
+
+        found = asyncio.run(
+            self.plugin.tool_chronicle(action="look", text="帮我找找油菜花")
+        )
+        self.assertTrue(found.get("found"))
+        self.assertIn("油菜花", found.get("spoken") or "")
+
+        # 找不到也只是呆萌一句，不带 is_error
+        missing = asyncio.run(self.plugin.tool_chronicle(action="look", text="找找鲸鱼"))
+        self.assertFalse(missing.get("is_error"))
+        self.assertEqual(missing.get("found"), False)
+        self.assertTrue(str(missing.get("spoken") or "").strip())
+
+        # 「忙不忙」是叙白的彩蛋：报今天被叫了几次
+        busy = asyncio.run(self.plugin.tool_chronicle(action="look", text="叙白你今天忙不忙"))
+        self.assertIn("今天", busy.get("spoken") or "")
+
+    def test_entry_calls_are_audited(self):
+        """宿主按 id 触发入口时也要留下记录（不是只有 chronicle 工具）。"""
+
+        self._boot()
+        self.plugin.on_chat_message(text="第一句话", sender="主人")
+        day = today()
+        asyncio.run(self.plugin.entry_recent(date=day, count=5))
+        logged = asyncio.run(self.plugin.entry_tool_calls())
+        rows = [item for item in logged.value["items"] if item["source"] == "entry"]
+        self.assertTrue(rows)
+        self.assertEqual(rows[0]["entry"], "recent")
+        self.assertTrue(rows[0]["ok"])
+        # 纯刷新入口不记，避免把记录淹掉
+        asyncio.run(self.plugin.entry_list_days(limit=0))
+        after = asyncio.run(self.plugin.entry_tool_calls())
+        names = [item["entry"] for item in after.value["items"] if item["source"] == "entry"]
+        self.assertNotIn("list_days", names)
+
+    def test_diary_intent_nudges_once(self):
+        """她说「要记进日记」却只停在嘴上时，叙白把动作和素材递过去。"""
+
+        self._boot()
+        self.plugin.on_chat_message(text="我们去看油菜花吧", sender="主人")
+        result = self.plugin.on_chat_message(
+            text="（突然想起什么）对了，要记进日记！", sender="猫娘"
+        )
+        self.assertTrue(result.value["diary_intent"]["diary_intent"])
+        body = self.plugin.pushed[-1]["parts"][0]["text"]
+        self.assertIn("write_diary", body)
+        self.assertIn("油菜花", body)
+        # 十分钟内重复说不再催
+        again = self.plugin.on_chat_message(text="真的要记进日记啦", sender="猫娘")
+        self.assertNotIn("diary_intent", again.value)
+
+    def test_diary_moment_hint_without_announcing(self):
+        """约定/誓言出现时，叙白只递一句「想写就直接写」，不要求她先宣告。"""
+
+        self._boot()
+        self.plugin.on_chat_message(text="那哥哥要说话算话！", sender="主人")
+        result = self.plugin.on_chat_message(
+            text="YUI永远都要让哥哥变成最幸福的人，这是我们的约定喵", sender="猫娘"
+        )
+        self.assertIn("diary_moment", result.value)
+        body = self.plugin.pushed[-1]["parts"][0]["text"]
+        self.assertIn("write_diary", body)
+        self.assertIn("不用先问", body)
+        # 半小时内再出现同样的词不再催
+        again = self.plugin.on_chat_message(text="这是我们的约定，永远都是！", sender="猫娘")
+        self.assertNotIn("diary_moment", again.value)
+
+    def test_simulated_catgirl_session(self):
+        """模拟一段真实对话：点名声、翻原文、找东西、封胶囊、翻不到。"""
+
+        self._boot()
+        day = today()
+        # ① 主人和猫娘各说一句（猫娘的话也进记录）
+        self.plugin.on_chat_message(text="我们去看油菜花吧", sender="主人")
+        self.plugin.on_chat_message(text="好呀，风把花瓣吹到我耳朵上了", sender="猫娘")
+
+        # ② 主人点名叙白：只递一次提示，不额外起一轮
+        hint = self.plugin.on_chat_message(text="叙白，帮我找找油菜花", sender="主人")
+        self.assertTrue(hint.value["xubai_hint"]["pushed"])
+        self.assertEqual(self.plugin.pushed[-1]["ai_behavior"], "read")
+
+        # ③ 她照提示调用工具，拿到一句能直接念的话
+        found = asyncio.run(self.plugin.tool_chronicle(action="look", text="找找油菜花"))
+        self.assertTrue(found["found"])
+        self.assertIn("油菜花", found["spoken"])
+
+        # ④ 按序号取原文：主人说的「哥哥说过」，她自己说的「你说过」
+        master_turn = asyncio.run(self.plugin.tool_chronicle(action="get_turn", date=day, index=1))
+        self.assertTrue(master_turn["spoken"].startswith("主人说过「"))
+        her_turn = asyncio.run(self.plugin.tool_chronicle(action="get_turn", date=day, index=2))
+        self.assertTrue(her_turn["spoken"].startswith("你说过「"))
+
+        # ⑤ 翻不到：呆萌一句，不报错
+        missing = asyncio.run(self.plugin.tool_chronicle(action="get_turn", date=day, index=99))
+        self.assertFalse(missing.get("is_error"))
+        self.assertFalse(missing["found"])
+        self.assertTrue(str(missing.get("spoken") or "").strip())
+
+        # ⑥ 封一枚胶囊
+        capsule = asyncio.run(
+            self.plugin.tool_chronicle(action="write_capsule", text="写给未来的我们", date=day)
+        )
+        self.assertTrue(capsule.get("id") or capsule.get("unlock_day"))
+
+        # ⑦ 这一整套都进了审计
+        logged = asyncio.run(self.plugin.entry_tool_calls())
+        actions = [item["entry"] for item in logged.value["items"]]
+        self.assertIn("look", actions)
+        self.assertIn("get_turn", actions)
+        self.assertIn("write_capsule", actions)
+
+    def test_read_capsule_with_index_reads_original_turn(self):
+        """她说「第75条」却调了 read_capsule：插件自动当成对话原文第 N 条。"""
+
+        self._boot()
+        self.plugin.on_chat_message(text="这是第75条之前的铺垫", sender="主人")
+        got = asyncio.run(
+            self.plugin.tool_chronicle(action="read_capsule", date=today(), index=1)
+        )
+        self.assertFalse(got.get("is_error"))
+        self.assertTrue(got["spoken"].startswith("主人说过「"))
+        self.assertEqual(got["note"], "这是对话原文的第 N 条（胶囊没有序号）")
 
     def test_tool_calls_are_recorded_and_listed(self):
         self._boot()
@@ -762,7 +905,11 @@ class PluginSmokeTests(unittest.TestCase):
         self.assertEqual(pushed["ai_behavior"], "read")
         self.assertIn("海边散步", pushed["parts"][0]["text"])
         # 只给日记正文，不带"请用你自己的口吻回应"这类指令句
-        self.assertTrue(pushed["parts"][0]["text"].startswith(f"【每日日记】{day}\n"))
+        text0 = pushed["parts"][0]["text"]
+        self.assertRegex(text0, r"^叙白（[^）]+）")
+        self.assertTrue(
+            text0.split("）", 1)[1].startswith(f"主人要的那天日记我抄好啦（{day}）：\n")
+        )
         self.assertNotIn("不要提到", pushed["parts"][0]["text"])
 
         # 普通聊天里提到「日记」不触发每日日记通道
@@ -784,6 +931,14 @@ class PluginSmokeTests(unittest.TestCase):
         self.assertEqual(parse("我曾经在10月6号第13条和你说过"), (f"{time.strftime('%Y')}-10-06", "第13条"))
         self.assertEqual(parse("我在10月6号第13条和你说过"), (f"{time.strftime('%Y')}-10-06", "第13条"))
         self.assertEqual(parse("2026-10-06 第13条，念给我听"), ("2026-10-06", "第13条"))
+        # 省掉「号/日」的写法也要认日期（「叙白10月30 第156条 念给她听」）：
+        # 认不出来会退回当日，取到今天的第 156 条，内容完全不对
+        self.assertEqual(
+            parse("那叙白10月30 第156条 念给她听", "叙白"),
+            (f"{time.strftime('%Y')}-10-30", "第156条"),
+        )
+        self.assertEqual(parse("叙白10月30 156条", "叙白"), (f"{time.strftime('%Y')}-10-30", "第156条"))
+        self.assertEqual(parse("10月30 第156条 念给她听"), (f"{time.strftime('%Y')}-10-30", "第156条"))
         # 没写日期：带"说过/念/记得"这类词才算引用，落到今天
         self.assertEqual(parse("把最后一条念一下")[1], "最后一条")
         self.assertEqual(parse("把最后一条念一下")[0], "")
@@ -857,17 +1012,20 @@ class PluginSmokeTests(unittest.TestCase):
         self.assertTrue(result.value["turn_reference"]["found"])
         self.assertEqual(result.value["turn_reference"]["index"], 2)
         pushed = self.plugin.pushed[-1]
-        self.assertEqual(pushed["visibility"], [])
+        self.assertEqual(pushed["visibility"], ["chat"])
         body = pushed["parts"][0]["text"]
-        # 只给"谁说的 + 原文"，不再带指令文本
-        self.assertEqual(body, "【引用原文】\n说话人：猫娘\n原文：第二句原话")
+        # 给出日期/序号 + 说话人 + 原文，不再带指令文本
+        self.assertRegex(body, r"^叙白（[^）]+）猫娘那天说过：「第二句原话」$")
+        # 点名叙白：叙白可见直出并要求猫娘接话
 
-        # 超范围：只说没找到
+        # 超范围：只说没找到（一句呆萌话，不是报错）
         result = self.plugin.on_chat_message(
             text=f"我在{day}第99条和你说过", sender="主人"
         )
         self.assertFalse(result.value["turn_reference"]["found"])
-        self.assertEqual(self.plugin.pushed[-1]["parts"][0]["text"], "【引用原文】未找到该条记录")
+        miss = self.plugin.pushed[-1]["parts"][0]["text"]
+        self.assertRegex(miss, r"^叙白（[^）]+）")
+        self.assertIn(miss.split("）", 1)[1], PLUGIN_MODULE.voice_mod.EMPTY_LINES)
 
         # 普通句子不触发
         before = len(self.plugin.pushed)
@@ -891,10 +1049,10 @@ class PluginSmokeTests(unittest.TestCase):
         result = self.plugin.on_chat_message(text="我说过油菜花吗", sender="主人")
         self.assertTrue(result.value["memory_cue"]["found"])
         body = self.plugin.pushed[-1]["parts"][0]["text"]
-        self.assertTrue(body.startswith("【回忆线索】\n"))
-        self.assertIn(f"时间：{day}", body)
-        self.assertIn("说话人：猫娘", body)
-        self.assertIn("发生了什么：", body)
+        self.assertRegex(body, r"^叙白（[^）]+）翻到啦——")
+        self.assertIn(f"在{day}说过", body)
+        self.assertIn("猫娘", body)
+        self.assertIn("那天大概是这样：", body)
         self.assertIn("花瓣吹到我耳朵上", body)
 
         # ② 没有日记 → 用备忘录段落
@@ -909,7 +1067,7 @@ class PluginSmokeTests(unittest.TestCase):
         )
         self.plugin.on_chat_message(text="还记得油菜花吗", sender="主人")
         body = self.plugin.pushed[-1]["parts"][0]["text"]
-        self.assertIn("发生了什么：下午我们在油菜花田里待到天黑", body)
+        self.assertIn("那天大概是这样：下午我们在油菜花田里待到天黑", body)
 
         # ③ 两者都没有 → 整行省略
         memo_mod.write(self.plugin.store, day, "")
@@ -917,9 +1075,11 @@ class PluginSmokeTests(unittest.TestCase):
         body = self.plugin.pushed[-1]["parts"][0]["text"]
         self.assertNotIn("发生了什么", body)
 
-        # 问句没命中 → 告诉她没找到
+        # 问句没命中 → 告诉她没找到（呆萌口吻）
         self.plugin.on_chat_message(text="我说过小宝宝吗", sender="主人")
-        self.assertEqual(self.plugin.pushed[-1]["parts"][0]["text"], "【回忆线索】没有找到相关记录")
+        miss = self.plugin.pushed[-1]["parts"][0]["text"]
+        self.assertRegex(miss, r"^叙白（[^）]+）")
+        self.assertIn(miss.split("）", 1)[1], PLUGIN_MODULE.voice_mod.EMPTY_LINES)
 
         # 陈述句（非问句）没命中 → 不塞噪音
         before = len(self.plugin.pushed)
@@ -946,6 +1106,98 @@ class PluginSmokeTests(unittest.TestCase):
         tidy = asyncio.run(self.plugin._auto_tidy_memo())
         self.assertEqual(tidy["status"], "skipped")
         self.assertEqual(self.plugin.pushed, [])
+
+    def test_memory_cards_crud_entries(self):
+        self._boot()
+        summary = "哥哥带我去了城郊的油菜花田，我在花里蹲着拍照沾了一身花粉，回家路上买了冰粉。"
+        saved = asyncio.run(
+            self.plugin.entry_cards_save(
+                card={
+                    "date": "2026-10-09",
+                    "title": "第一次一起看油菜花",
+                    "summary": summary,
+                    "source": {"kind": "manual", "day": "2026-10-09"},
+                }
+            )
+        )
+        self.assertTrue(saved.value["saved"])
+        card = saved.value["card"]
+        self.assertTrue(card["id"].startswith("m-20261009-"))
+
+        listing = asyncio.run(self.plugin.entry_cards_list())
+        self.assertEqual(listing.value["total"], 1)
+        self.assertEqual(listing.value["counts"]["by_source"]["manual"], 1)
+
+        # 标题撞车：默认不保存，force 之后才落库
+        similar = asyncio.run(
+            self.plugin.entry_cards_save(card={"date": "2026-10-10", "title": "第一次一起看油菜花", "summary": summary})
+        )
+        self.assertFalse(similar.value["saved"])
+        self.assertEqual(similar.value["similar"]["id"], card["id"])
+        forced = asyncio.run(
+            self.plugin.entry_cards_save(
+                card={"date": "2026-10-10", "title": "第一次一起看油菜花", "summary": summary},
+                force=True,
+            )
+        )
+        self.assertTrue(forced.value["saved"])
+
+        # 归档后不再出现在默认列表，但「已归档」筛选能找回
+        archived = asyncio.run(
+            self.plugin.entry_cards_save(card=dict(card, archived=True), force=True)
+        )
+        self.assertTrue(archived.value["saved"])
+        self.assertEqual(asyncio.run(self.plugin.entry_cards_list()).value["total"], 1)
+        self.assertEqual(
+            asyncio.run(self.plugin.entry_cards_list(archived=True)).value["total"], 1
+        )
+
+        # 生成入口：没有模型时不启动
+        self.assertIn(
+            asyncio.run(self.plugin.entry_cards_generate(limit=2)).value.get("reason"),
+            {"no_llm", "not_ready"},
+        )
+        # 没有在跑的任务时，停止入口直接返回未停止
+        self.assertFalse(asyncio.run(self.plugin.entry_cards_stop()).value["stopped"])
+
+    def test_memory_cards_save_respects_max_cards(self):
+        self._boot()
+        memo = (
+            "- 08:00 我们去了城郊油菜花田，我在花田里蹲着拍照沾了一身花粉\n"
+            "- 12:00 从城郊油菜花田回家路上买了冰粉，哥哥说裤子上全是花粉\n"
+            "- 20:00 在厨房试做新菜，锅底糊了，满屋子都是焦味，最后点了外卖\n"
+        )
+        sections = {
+            "cards": [
+                {
+                    "title": "第一次一起去油菜花田",
+                    "time_text": "上午",
+                    "place": "城郊油菜花田",
+                    "summary": "我们去了城郊油菜花田，我在花田里蹲着拍照沾了一身花粉，哥哥笑了一路。",
+                    "tags": ["出行"],
+                },
+                {
+                    "title": "回家路上的冰粉",
+                    "time_text": "中午",
+                    "place": "城郊油菜花田",
+                    "summary": "从城郊油菜花田回家路上买了冰粉，哥哥说裤子上全是花粉，我笑了半天。",
+                    "tags": ["日常"],
+                },
+                {
+                    "title": "厨房里的糊锅新菜",
+                    "time_text": "晚上",
+                    "place": "厨房",
+                    "summary": "在厨房试做新菜，锅底糊了，满屋子都是焦味，最后只好点了外卖填肚子。",
+                    "tags": ["日常"],
+                },
+            ]
+        }
+        saved = self.plugin._save_memory_cards("2026-10-09", sections, memo, max_cards=2)
+        self.assertEqual(saved, 2)
+        from chronicle import memories
+
+        data = memories.load(memories.path_for(self.data_root))
+        self.assertEqual(len(data["cards"]), 2)
 
     def test_cat_diary_private_readable_option(self):
         self._boot()
@@ -977,12 +1229,11 @@ class PluginSmokeTests(unittest.TestCase):
         own = asyncio.run(self.plugin.entry_cat_read_diary(date=day))
         self.assertTrue(own.value["exists"])
 
-        # 插件面板同样隐藏私密正文（仍报告这一天有日记）
-        self.plugin._panel_day = day
-        ctx = asyncio.run(self.plugin.panel_context())
-        self.assertTrue(ctx["cat_diary_exists"])
-        self.assertTrue(ctx["cat_diary_hidden"])
-        self.assertEqual(ctx["cat_diary_text"], "")
+        # 浏览页视图同样隐藏私密正文（仍报告这一天有日记）
+        self.assertEqual(
+            self.plugin.store.cat_diary_markdown(day, include_private=False), ""
+        )
+        self.assertTrue(self.plugin.store.cat_diary_entries(day))
 
     def test_cat_diary_entry_management_entries(self):
         self._boot()
@@ -1059,7 +1310,7 @@ class PluginSmokeTests(unittest.TestCase):
         self.assertEqual(single.value["total"], 3)
 
         # 取到的原文附带叙白的口吻：哥哥说的 → 「哥哥说过…」
-        self.assertTrue(single.value["spoken"].startswith("哥哥说过「"))
+        self.assertTrue(single.value["spoken"].startswith("主人说过「"))
         self.assertTrue(single.value["spoken"].endswith("第二句话」"))
 
         recent = asyncio.run(self.plugin.entry_recent(count=2, date=day))
@@ -1172,13 +1423,17 @@ class PluginSmokeTests(unittest.TestCase):
 
         yesterday = Turn(ts=self.now - 86400, text="昨天说的话", role="user", speaker="主人")
         self.plugin.store.append_turns([yesterday])
-        # 预置一篇每日日记，确认即使日记存在也不会推送提示
-        self.plugin.store.write_diary(yesterday.day, "# 每日日记\n\n昨天很开心。\n")
         built = asyncio.run(self.plugin._finalize_pending())
         self.assertEqual(built, [yesterday.day])
-        self.assertTrue(self.plugin.store.has_chapter(yesterday.day))
-        self.assertTrue(self.plugin.store.has_diary(yesterday.day))
+        # 章节改为按需生成：结算只补日记，不再预写章节文件
+        self.assertFalse(self.plugin.store.has_chapter(yesterday.day))
         self.assertFalse(self.plugin.pushed)
+
+        # 真要读章节时才现排并落盘
+        chapter = asyncio.run(self.plugin.entry_read_chapter(date=yesterday.day))
+        self.assertTrue(chapter.value["exists"])
+        self.assertIn("昨天说的话", chapter.value["markdown"])
+        self.assertTrue(self.plugin.store.has_chapter(yesterday.day))
 
         asyncio.run(self.plugin._finalize_pending())
         # 重复结算也不会推送提示
@@ -1308,7 +1563,11 @@ class PluginSmokeTests(unittest.TestCase):
     def test_catalog_is_silent_until_enabled_and_send_defaults_to_read(self):
         self._boot()
         self.assertFalse(self.plugin.cfg.catalog_enabled)
-        self.assertIsNone(self.plugin._catalog_window)
+        self.assertIsNone(self.plugin._catalog_host)
+        # Tk 在独立子进程里画窗口：插件进程不开窗就不加载 tkinter
+        self.assertFalse(
+            any(name == "tkinter" or name.startswith("tkinter.") for name in sys.modules)
+        )
         disabled = asyncio.run(self.plugin.tool_catalog_open(query=""))
         self.assertFalse(disabled["opened"])
         self.assertEqual(disabled["reason"], "catalog_disabled")
@@ -1428,6 +1687,268 @@ class PluginSmokeTests(unittest.TestCase):
         )
         self.assertIsInstance(again, PLUGIN_MODULE.Ok)
         self.assertEqual(len(again.value["session"]["reviews"]), 2)
+
+
+    # ── 日包：一次素材，多任务共用（缓存命中）───────────────────────
+
+    def test_day_pack_shares_one_material_and_runs_in_order(self):
+        self._boot()
+        from chronicle.models import Turn  # type: ignore
+
+        yesterday = Turn(ts=self.now - 86400, text="昨天买了小鱼干", role="user", speaker="主人")
+        self.plugin.store.append_turns([yesterday])
+        day = yesterday.day
+        PLUGIN_MODULE.memo_mod.write(
+            self.plugin.store, day, "- 主人说昨天买了小鱼干\n- 主人说昨天买了小鱼干"
+        )
+
+        seen: list[tuple[str, str]] = []
+
+        async def fake_retry(endpoint, prompt, *, attempts=3, timeout=60.0, temperature=0.4,
+                             logger=None, retry_delay=1.0, system=None, meta=None):
+            # 记下整段 prompt；任务尾巴在最后
+            seen.append((prompt, prompt.rsplit("\n", 1)[-1]))
+            if meta is not None:
+                meta.update({"prompt_tokens": 1000, "cached_tokens": 900 if len(seen) > 1 else 0})
+            if "章节标题" in prompt:
+                return "小鱼干之夜", "", 1
+            if "任务：整理" in prompt:
+                return "- 昨天买了小鱼干", "", 1
+            if "记忆卡" in prompt:
+                return "无", "", 1
+            if "先不要写日记" in prompt:
+                return "1. 下午买鱼\n2. 晚上吃鱼\n3. 夜里聊天", "", 1
+            return f"第{len(seen)}段正文", "", 1
+
+        async def fake_single(endpoint, prompt, *, timeout=60.0, temperature=0.4,
+                              logger=None, system=None, meta=None):
+            return "", "should_not_reach"
+
+        self.plugin.llm_endpoint = PLUGIN_MODULE.llm_mod.LlmEndpoint(
+            base_url="http://stub", model="stub-model"
+        )
+        with mock.patch.object(self.plugin, "_refresh_llm", lambda: None), \
+                mock.patch.object(PLUGIN_MODULE.llm_mod, "achat_completion_with_retry", fake_retry), \
+                mock.patch.object(PLUGIN_MODULE.llm_mod, "achat_completion", fake_single):
+            result = asyncio.run(self.plugin._run_day_pack(day))
+
+        self.assertEqual(result["status"], "done")
+        # 标题 / 备忘录 / 记忆卡 / 日记 全部走完
+        self.assertEqual(result["tasks"]["title"], "ok")
+        self.assertEqual(result["tasks"]["memo"], "ok")
+        self.assertEqual(result["tasks"]["diary"], "ok")
+        # 所有调用共用同一份素材（逐字节相同），素材已落盘
+        material_path = self.data_root / "material" / f"{day}.txt"
+        self.assertTrue(material_path.is_file(), "素材包应落盘复用")
+        material_text = material_path.read_text(encoding="utf-8")
+        for prompt, _ in seen:
+            self.assertTrue(
+                prompt.startswith(material_text), "素材前缀被改动，缓存会全部失效"
+            )
+        # 日记已写，且调用顺序是 标题 → 备忘录 → 卡片 → 骨架 → 分段
+        self.assertTrue(self.plugin.store.has_diary(day))
+        self.assertEqual(len(seen), 7)  # 标题 + 备忘录 + 卡片 + 骨架 + 3 段日记
+        self.assertIn("章节标题", seen[0][0])
+        self.assertIn("任务：整理", seen[1][0])
+        self.assertIn("记忆卡", seen[2][0])
+        self.assertIn("先不要写日记", seen[3][0])
+        # 记账文件留下了缓存命中量
+        ledger = (self.data_root / "llm_calls.jsonl").read_text(encoding="utf-8").splitlines()
+        self.assertGreaterEqual(len(ledger), 4)
+        self.assertIn("cached_tokens", ledger[0])
+
+
+    def test_backfill_queue_one_day_per_interval_with_daily_cap(self):
+        self._boot()
+        from chronicle.models import Turn  # type: ignore
+
+        # 三天历史积压：有原话、有备忘录，没日记也没整理过
+        days = []
+        for offset in (10, 9, 8):
+            turn = Turn(ts=self.now - offset * 86400, text=f"第{offset}天的话", role="user", speaker="主人")
+            self.plugin.store.append_turns([turn])
+            PLUGIN_MODULE.memo_mod.write(self.plugin.store, turn.day, "- 一句备忘")
+            days.append(turn.day)
+        days.sort()
+
+        async def fake_pack(day=None, **kwargs):
+            self.plugin.store.write_diary(day, f"# {day}\n")
+            PLUGIN_MODULE.memo_mod.write_tidy_mark(self.plugin.store, day, "now")
+            return {"day": day, "status": "done", "tasks": {"diary": "ok"}}
+
+        with mock.patch.object(self.plugin, "_run_day_pack", fake_pack):
+            # 队列没开 → idle
+            self.assertEqual(asyncio.run(self.plugin._backfill_step())["status"], "idle")
+
+            state = self.plugin.store.load_state()
+            job = self.plugin._load_backfill(state)
+            job.update({"enabled": True, "interval": 1800, "limit_per_day": 2, "last_run_ts": 0.0})
+            self.plugin._save_backfill(state, job)
+
+            first = asyncio.run(self.plugin._backfill_step())
+            self.assertEqual(first["status"], "done")
+            self.assertEqual(first["count"], 1)
+            # 刚跑过 → 等下一个 30 分钟
+            self.assertEqual(asyncio.run(self.plugin._backfill_step())["status"], "waiting")
+
+            # 把上次时间拨回去，再跑一天到达上限
+            state = self.plugin.store.load_state()
+            job = self.plugin._load_backfill(state)
+            job["last_run_ts"] = 0.0
+            self.plugin._save_backfill(state, job)
+            second = asyncio.run(self.plugin._backfill_step())
+            self.assertEqual(second["count"], 2)
+
+            state = self.plugin.store.load_state()
+            job = self.plugin._load_backfill(state)
+            job["last_run_ts"] = 0.0
+            self.plugin._save_backfill(state, job)
+            capped = asyncio.run(self.plugin._backfill_step())
+            self.assertEqual(capped["status"], "daily_limit")
+            self.assertEqual(len(job["done"]), 2)
+
+            # 上限放开后把剩下的做完 → 队列自动关闭
+            state = self.plugin.store.load_state()
+            job = self.plugin._load_backfill(state)
+            job.update({"last_run_ts": 0.0, "limit_per_day": 10})
+            self.plugin._save_backfill(state, job)
+            third = asyncio.run(self.plugin._backfill_step())
+            self.assertEqual(third["status"], "done")
+
+            state = self.plugin.store.load_state()
+            job = self.plugin._load_backfill(state)
+            job["last_run_ts"] = 0.0
+            self.plugin._save_backfill(state, job)
+            finished = asyncio.run(self.plugin._backfill_step())
+            self.assertEqual(finished["status"], "finished")
+            self.assertFalse(self.plugin.store.load_state()["backfill_job"]["enabled"])
+            self.assertEqual(len(days), 3)
+
+    def test_backfill_retry_does_not_consume_daily_quota(self):
+        self._boot()
+        from chronicle.models import Turn  # type: ignore
+
+        turn = Turn(ts=self.now - 10 * 86400, text="一天的话", role="user", speaker="主人")
+        self.plugin.store.append_turns([turn])
+        PLUGIN_MODULE.memo_mod.write(self.plugin.store, turn.day, "- 一句备忘")
+
+        async def fake_pack(day=None, **kwargs):
+            return {"day": day, "status": "failed", "tasks": {"memo": "failed:timeout"}}
+
+        with mock.patch.object(self.plugin, "_run_day_pack", fake_pack):
+            state = self.plugin.store.load_state()
+            job = self.plugin._load_backfill(state)
+            job.update({"enabled": True, "interval": 1800, "limit_per_day": 1, "last_run_ts": 0.0})
+            self.plugin._save_backfill(state, job)
+
+            first = asyncio.run(self.plugin._backfill_step())
+            self.assertEqual(first["status"], "retry")
+            # 失败重试不占当天配额，第二天数仍是 0
+            self.assertEqual(first["count"], 0)
+
+    def test_push_to_catgirl_carries_target_lanlan(self):
+        self._boot()
+        self.plugin.cfg.catgirl_name = "黄豆粉"
+        self.plugin.ctx._current_lanlan = "黄豆粉"
+
+        self.assertTrue(self.plugin._push_to_catgirl("该记日记了"))
+        call = self.plugin.pushed[-1]
+        self.assertEqual(call.get("target_lanlan"), "黄豆粉")
+        self.assertEqual(call.get("visibility"), [])
+
+    def test_push_message_compat_falls_back_when_host_rejects_target(self):
+        self._boot()
+        self.plugin.cfg.catgirl_name = "黄豆粉"
+        seen: dict = {}
+
+        def strict(**kwargs):
+            if "target_lanlan" in kwargs:
+                raise TypeError("unexpected keyword argument 'target_lanlan'")
+            seen.update(kwargs)
+            return {"submitted": True}
+
+        with mock.patch.object(self.plugin, "push_message", strict):
+            ok = self.plugin._push_to_catgirl("该记日记了")
+
+        self.assertTrue(ok)
+        self.assertNotIn("target_lanlan", seen)
+        self.assertEqual(seen.get("source"), "neko_daily_chronicle")
+
+    def test_spirit_name_config_and_tool_description_sync(self):
+        self._boot()
+        self.assertEqual(self.plugin._spirit_name(), "叙白")
+        # 模拟宿主里已注册的 chronicle 工具元信息
+        self.plugin._llm_tools = {"chronicle": {"name": "chronicle", "description": "旧描述"}}
+        notified = []
+        self.plugin._notify_llm_tool_registered = notified.append
+        self.ctx.config.payload["chronicle"]["spirit_name"] = "小抄"
+        self.plugin._apply_config(self.ctx.config.payload)
+        self.assertEqual(self.plugin.cfg.spirit_name, "小抄")
+        self.assertTrue(notified)
+        self.assertIn("小抄是主人送你的小精灵", notified[-1]["description"])
+        self.assertNotIn("叙白", notified[-1]["description"])
+        # 配置里的名字会写进说话前缀、点名触发
+        pushed = self.plugin.on_chat_message(text="小抄，你在吗", sender="主人")
+        self.assertTrue(pushed.value.get("xubai") or pushed.value.get("hinted") or self.plugin.pushed)
+        self.assertRegex(self.plugin.pushed[-1]["parts"][0]["text"], r"^小抄（[^）]+）")
+        # 名字太长/非法回落默认
+        self.ctx.config.payload["chronicle"]["spirit_name"] = "   "
+        self.plugin._apply_config(self.ctx.config.payload)
+        self.assertEqual(self.plugin._spirit_name(), "叙白")
+
+    def test_memory_card_seq_and_fuzzy_call(self):
+        self._boot()
+        asyncio.run(
+            self.plugin.entry_cards_save(
+                card={
+                    "date": "2026-10-09",
+                    "title": "第一次一起看油菜花",
+                    "summary": "在城郊油菜花田拍照沾了花粉",
+                }
+            )
+        )
+        asyncio.run(
+            self.plugin.entry_cards_save(
+                card={
+                    "date": "2026-10-12",
+                    "title": "雨夜一起吃烧鹅",
+                    "summary": "晚饭在巷口烧鹅店躲雨",
+                }
+            )
+        )
+        listed = asyncio.run(self.plugin.entry_cards_list())
+        seqs = sorted(card["seq"] for card in listed.value["cards"])
+        self.assertEqual(seqs, [1, 2])
+
+        # 聊天口令：序号
+        result = self.plugin.on_chat_message(text="叙白 记忆卡 1", sender="主人")
+        self.assertTrue(result.value["memory_card"]["found"])
+        self.assertEqual(result.value["memory_card"]["seq"], 1)
+        self.assertIn("记忆卡 #1", self.plugin.pushed[-1]["parts"][0]["text"])
+        self.assertIn("油菜花", self.plugin.pushed[-1]["parts"][0]["text"])
+        # 聊天口令：模糊名称
+        result2 = self.plugin.on_chat_message(text="叙白 记忆卡 烧鹅", sender="主人")
+        self.assertTrue(result2.value["memory_card"]["found"])
+        self.assertEqual(result2.value["memory_card"]["seq"], 2)
+        # 没找到也不报错
+        result3 = self.plugin.on_chat_message(text="叙白 记忆卡 量子物理", sender="主人")
+        self.assertFalse(result3.value["memory_card"]["found"])
+        self.assertEqual(result3.value["memory_card"]["reason"], "no_match")
+        # 工具 action=memory_card 也支持序号/名称
+        by_seq = asyncio.run(self.plugin.tool_memory_card(index=1))
+        self.assertTrue(by_seq["found"])
+        self.assertEqual(by_seq["seq"], 1)
+        by_name = asyncio.run(self.plugin.tool_chronicle(action="memory_card", text="油菜花田"))
+        self.assertTrue(by_name["found"])
+        self.assertEqual(by_name["seq"], 1)
+        # 审计记录里带上了查询词与结果摘要
+        audit = asyncio.run(self.plugin.entry_tool_calls(day=today(), limit=30))
+        rows = audit.value["items"]
+        look_rows = [row for row in rows if row.get("entry") == "memory_card"]
+        self.assertTrue(look_rows)
+        self.assertEqual(look_rows[0]["args"].get("query"), "油菜花田")
+        self.assertTrue(look_rows[0]["result"].get("found"))
+        self.assertEqual(look_rows[0]["result"].get("seq"), 1)
 
 
 if __name__ == "__main__":

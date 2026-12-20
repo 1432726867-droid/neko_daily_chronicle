@@ -156,6 +156,24 @@ class ConfigTests(unittest.TestCase):
         self.assertTrue(public["llm_api_key_set"])
         self.assertNotIn("sk-secret", repr(public))
 
+    def test_card_limits(self):
+        cfg = config_mod.ChronicleConfig()
+        self.assertEqual(
+            (cfg.cards_run_limit, cfg.cards_daily_min, cfg.cards_daily_max), (5, 1, 2)
+        )
+        parsed = config_mod.ChronicleConfig.from_mapping(
+            {"chronicle": {"cards_run_limit": 8, "cards_daily_min": 1, "cards_daily_max": 3}}
+        )
+        self.assertEqual(
+            (parsed.cards_run_limit, parsed.cards_daily_min, parsed.cards_daily_max), (8, 1, 3)
+        )
+        # 上限小于下限时夹到下限，并记一条警告
+        swapped = config_mod.ChronicleConfig.from_mapping(
+            {"chronicle": {"cards_daily_min": 3, "cards_daily_max": 1}}
+        )
+        self.assertEqual(swapped.cards_daily_max, 3)
+        self.assertTrue(swapped.warnings)
+
 
 class ChapterTests(unittest.TestCase):
     def test_build_chapter_structure(self):

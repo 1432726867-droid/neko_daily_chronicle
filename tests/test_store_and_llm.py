@@ -9,10 +9,11 @@ import pathlib
 import shutil
 import unittest
 import uuid
+import zipfile
 from unittest import mock
 
 from chronicle import config as config_mod
-from chronicle import llm, models
+from chronicle import llm, memo as memo_mod, models
 from chronicle import store as store_mod
 from chronicle.models import ROLE_ASSISTANT, ROLE_USER, Turn
 
@@ -156,18 +157,15 @@ class CatDiaryStoreTests(unittest.TestCase):
             "第二篇悄悄话\n"
         )
         self.store._atomic_write(self.store.cat_diary_path(self.today), legacy)
-        self.assertFalse(self.store.cat_entries_path(self.today).is_file())
+        self.assertEqual(self.store.meta.entries_load(self.today), [])
 
         entries = self.store.cat_diary_entries(self.today)
         self.assertEqual([item["text"] for item in entries], ["第一篇喵～", "第二篇悄悄话"])
         self.assertEqual(entries[0]["mood"], "happy")
         self.assertEqual(entries[0]["tags"], ["日常", "写日记"])
         self.assertEqual(entries[1]["visibility"], "private")
-        # 迁移后 JSON 落盘，Markdown 仍在且内容完整
-        payload = json.loads(
-            self.store.cat_entries_path(self.today).read_text(encoding="utf-8")
-        )
-        self.assertEqual(len(payload["entries"]), 2)
+        # 迁移后条目进库；Markdown 视图由条目即时渲染
+        self.assertEqual(len(self.store.meta.entries_load(self.today)), 2)
         self.assertIn("第一篇喵～", self.store.read_cat_diary(self.today))
         # 浏览页视图按可见性过滤
         filtered = self.store.cat_diary_markdown(self.today, include_private=False)
@@ -262,6 +260,76 @@ class CatDiaryStoreTests(unittest.TestCase):
         self.assertEqual(throwback[0]["date"], self.last_year)
         self.assertEqual(throwback[0]["years_ago"], 1)
         self.assertEqual(self.store.cat_diary_throwback(day=self.today, years=0)[0]["count"], 1)
+
+
+class MetaMigrationTests(unittest.TestCase):
+    """旧逐天文件 → store.db 的一次性迁移：内容不丢、原件备份后删除、可重复执行。"""
+
+    def setUp(self):
+        self.root = make_temp_dir()
+        self.cfg = config_mod.ChronicleConfig()
+        self.day = "2026-10-06"
+
+    def tearDown(self):
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def test_legacy_meta_files_move_into_db(self):
+        chapters = self.root / "chapters"
+        cat_dir = self.root / "neko_diary" / ".entries"
+        chapters.mkdir(parents=True, exist_ok=True)
+        cat_dir.mkdir(parents=True, exist_ok=True)
+
+        memo = chapters / f"备忘录-{self.day}.md"
+        memo.write_text("今天在油菜花田里待到天黑。\n", encoding="utf-8")
+        tidy = chapters / f"备忘录-{self.day}.tidied.json"
+        tidy.write_text(json.dumps({"tidied_at": "2026-10-06 21:00"}), encoding="utf-8")
+        title = chapters / f"章节标题-{self.day}.txt"
+        title.write_text("油菜花田", encoding="utf-8")
+        entry = self.root / "neko_diary" / ".entries" / f"{self.day}.json"
+        entry.write_text(
+            json.dumps(
+                {
+                    "entries": [
+                        {
+                            "id": "abc123",
+                            "text": "第一句喵",
+                            "time": "13:00",
+                            "created_at": f"{self.day}T13:00:00",
+                        }
+                    ]
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        view = self.root / "neko_diary" / f"{self.day}.md"
+        view.write_text("# 旧视图\n", encoding="utf-8")
+
+        store = store_mod.ChronicleStore(self.root, self.cfg)
+        store.ensure_dirs()
+
+        self.assertEqual(memo_mod.read(store, self.day), "今天在油菜花田里待到天黑。\n")
+        self.assertEqual(memo_mod.read_tidy_mark(store, self.day), "2026-10-06 21:00")
+        self.assertEqual(memo_mod.read_title(store, self.day), "油菜花田")
+        self.assertEqual(
+            [item["text"] for item in store.cat_diary_entries(self.day)], ["第一句喵"]
+        )
+        for path in (memo, tidy, title, entry, view):
+            self.assertFalse(path.exists(), f"{path.name} 应该已经搬进 store.db")
+
+        backups = list((self.root / "_backup").glob("meta-*.zip"))
+        self.assertEqual(len(backups), 1)
+        with zipfile.ZipFile(backups[0]) as archive:
+            names = set(archive.namelist())
+        self.assertIn(f"chapters/备忘录-{self.day}.md", names)
+        self.assertIn(f"neko_diary/.entries/{self.day}.json", names)
+
+        # 幂等：再打开一次不重复备份、不丢内容
+        again = store_mod.ChronicleStore(self.root, self.cfg)
+        again.ensure_dirs()
+        self.assertEqual(again.meta_migration.get("files"), 0)
+        self.assertEqual(len(list((self.root / "_backup").glob("meta-*.zip"))), 1)
+        self.assertEqual(memo_mod.read(again, self.day), "今天在油菜花田里待到天黑。\n")
 
 
 class LlmTests(unittest.TestCase):

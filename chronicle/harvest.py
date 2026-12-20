@@ -92,6 +92,7 @@ ROLE_PATTERNS: tuple[tuple[str, str], ...] = (
 HOST_PROMPT_MARKERS = (
     "======以下为",
     "======以上为",
+    "======[系统通知]",
     "不要生成思考过程",
     "以下为环境提示",
 )
@@ -558,7 +559,7 @@ def resolve_roles(
             resolved[index] = ROLE_ASSISTANT
 
     result: list[Turn] = []
-    for turn, role in zip(ordered, resolved):
+    for turn, role in zip(ordered, resolved, strict=True):
         if role == turn.role:
             result.append(turn)
             continue

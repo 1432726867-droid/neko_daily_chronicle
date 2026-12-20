@@ -24,6 +24,12 @@ LLM_PROVIDERS = ("auto", "host", "plugin")
 DIARY_SOURCES = ("memor", "transcript", "auto")
 MEMO_APPEND_MODES = ("tail", "line", "append")
 SCREENING_MODES = ("line", "scene")
+#: 叙白 / 猫娘档位（合并了原来的分工档位与描述档位）：
+#: 1=叙白模式（口令全由叙白直出，猫娘只留写日记/封胶囊）；2=混合（默认，口令直出+猫娘也能调工具）；
+#: 3=猫娘模式（叙白不抢答、不露面，全靠猫娘自己调用工具）。
+SPIRIT_TIERS = (1, 2, 3)
+#: 旧版分工档位 -> 新档位（向后兼容旧配置）。
+LEGACY_SPIRIT_MODE_TIERS = {"spirit_only": 1, "mixed": 2, "catgirl_only": 3}
 
 #: 猫娘日记的可见性取值（``private`` = 仅自己可见，但猫娘仍读得到）。
 CAT_DIARY_VISIBILITIES = ("public", "private")
@@ -120,7 +126,7 @@ class ChronicleConfig:
     keyword_top_n: int = 8
     highlight_top_n: int = 5
     llm_max_chars: int = 24000
-    llm_timeout_seconds: float = 60.0
+    llm_timeout_seconds: float = 120.0
     #: 单次模型请求失败后的重试次数上限（含第一次，共尝试这么多次）。
     llm_retry_attempts: int = 3
     llm_temperature: float = 0.4
@@ -137,6 +143,18 @@ class ChronicleConfig:
         default_factory=lambda: ["我说过", "我提过", "是不是说过", "之前说过"]
     )
 
+    # 语义检索（basic-memory 旁挂）：默认关闭；关闭时浏览页连入口都不显示。
+    # 只在浏览页点「同步索引」/发起检索时才起一次子进程，平时零开销。
+    semantic_enabled: bool = False
+    semantic_cli: str = ""
+    semantic_vault: str = ""
+    semantic_project: str = ""
+    semantic_mode: str = "hybrid"
+    semantic_timeout: float = 45.0
+    semantic_sync_timeout: float = 900.0
+    semantic_page_size: int = 20
+    semantic_snippet_limit: int = 160
+
     cat_diary_enabled: bool = True
     cat_diary_dir: str = "neko_diary"
     cat_diary_word_limit: int = 500
@@ -146,6 +164,8 @@ class ChronicleConfig:
     cat_diary_default_mood: str = "neutral"
     #: 猫娘标了「私密」的日记是否可读（浏览页 / 插件面板）；猫娘自己始终读得到。
     cat_diary_private_readable: bool = True
+    #: 断更催稿：连着几天没写日记就让叙白轻声提醒一次。默认关闭——写不写由她自己决定。
+    cat_diary_nudge_enabled: bool = False
 
     # 放映厅：低频功能，只在打开放映页时读写；关闭时不启动任何后台任务。
     screening_enabled: bool = True
@@ -205,7 +225,6 @@ class ChronicleConfig:
     read_host_memory_store: bool = True
     memory_store_limit: int = 200
     memory_store_character: str = ""
-    live_refresh_seconds: int = 300
     compile_on_startup: bool = True
     startup_backfill_days: int = 3
     finalize_enabled: bool = True
@@ -215,12 +234,30 @@ class ChronicleConfig:
     # 每日备忘录取自宿主（定时器固定 30 分钟一次）；本字段仅兼容历史配置的读取。
     memo_fetch_seconds: int = 1800
     auto_title_from_memo: bool = True
+    #: 用模型整理备忘录时顺带给出的章节标题；关掉就回落到随机备忘录行/模板
+    chapter_use_suggested_title: bool = True
+
+    # 记忆卡：一次手动批量生成最多落库几张；之后每天整理昨日备忘录时自动补 1~2 张
+    cards_run_limit: int = 5
+    cards_daily_min: int = 1
+    cards_daily_max: int = 2
 
     # 称呼（写进章节/日记的展示名）
     master_name: str = "主人"
     catgirl_name: str = "猫娘"
+    #: 记录精灵的名字（默认「叙白」）：说话前缀、工具描述、点名触发都用它。
+    spirit_name: str = "叙白"
+    #: 叙白开口后是否让猫娘主动接话（默认关：只挂进上下文，等主人下一次说话一起带进去）。
+    spirit_auto_reply: bool = False
+    #: 叙白 / 猫娘档位：1=叙白模式；2=混合（默认）；3=猫娘模式。描述详略跟着档位走。
+    spirit_tier: int = 2
     # 日记字数上限（本地第一人称日记按此截断）
     diary_word_limit: int = 400
+    #: 分段写日记的段数：1=整篇一次生成；2~4=先出骨架再逐段写（共享同一份素材前缀，
+    #: DeepSeek 前缀缓存命中后每段只付缓存价，长日记不会因单次超时而失败）。
+    diary_segments: int = 3
+    #: 分段写日记时每段的字数上限。
+    diary_segment_chars: int = 220
 
     # 隐私
     redact: list[str] = field(default_factory=list)
@@ -335,12 +372,49 @@ class ChronicleConfig:
         cfg.diary_language = str_field("diary_language", cfg.diary_language)
         cfg.master_name = str_field("master_name", cfg.master_name)
         cfg.catgirl_name = str_field("catgirl_name", cfg.catgirl_name)
-        cfg.memory_store_character = str_field("memory_store_character", cfg.memory_store_character)
+        if "spirit_name" in section:
+            parsed_name = _parse_str(section["spirit_name"])
+            if parsed_name is None:
+                note("spirit_name", section["spirit_name"], cfg.spirit_name)
+            else:
+                clean_name = " ".join(parsed_name.split())
+                if not (1 <= len(clean_name) <= 12) or any(ch in clean_name for ch in "【】[]\n\r\t"):
+                    note("spirit_name", section["spirit_name"], cfg.spirit_name)
+                else:
+                    cfg.spirit_name = clean_name
+        cfg.spirit_auto_reply = bool_field("spirit_auto_reply", cfg.spirit_auto_reply)
+        # 合并档位：优先读 spirit_tier；旧配置的 spirit_mode（单叙白/混合/单猫娘）自动换算；
+        # 旧的 tool_description_tier 只影响当年描述详略，不再单独生效，统一落回默认 2 档。
+        if "spirit_tier" in section:
+            parsed_tier = _parse_int(section["spirit_tier"], minimum=1, maximum=3)
+            if parsed_tier is None:
+                note("spirit_tier", section["spirit_tier"], cfg.spirit_tier)
+            else:
+                cfg.spirit_tier = parsed_tier
+        elif "spirit_mode" in section:
+            legacy_mode = str(section.get("spirit_mode") or "").strip().lower()
+            cfg.spirit_tier = LEGACY_SPIRIT_MODE_TIERS.get(legacy_mode, 2)
+        cfg.memory_store_character = blankable_field("memory_store_character", cfg.memory_store_character)
         cfg.memo_enabled = bool_field("memo_enabled", cfg.memo_enabled)
         cfg.memo_fetch_seconds = int_field(
             "memo_fetch_seconds", cfg.memo_fetch_seconds, minimum=60, maximum=86400
         )
         cfg.auto_title_from_memo = bool_field("auto_title_from_memo", cfg.auto_title_from_memo)
+        cfg.chapter_use_suggested_title = bool_field(
+            "chapter_use_suggested_title", cfg.chapter_use_suggested_title
+        )
+        cfg.cards_run_limit = int_field(
+            "cards_run_limit", cfg.cards_run_limit, minimum=1, maximum=50
+        )
+        cfg.cards_daily_min = int_field(
+            "cards_daily_min", cfg.cards_daily_min, minimum=0, maximum=10
+        )
+        cfg.cards_daily_max = int_field(
+            "cards_daily_max", cfg.cards_daily_max, minimum=1, maximum=10
+        )
+        if cfg.cards_daily_max < cfg.cards_daily_min:
+            note("cards_daily_max", cfg.cards_daily_max, cfg.cards_daily_min)
+            cfg.cards_daily_max = cfg.cards_daily_min
         cfg.llm_base_url = str_field("llm_base_url", "")
         cfg.llm_model = str_field("llm_model", "")
         cfg.llm_api_key = str_field("llm_api_key", "")
@@ -398,8 +472,9 @@ class ChronicleConfig:
         cfg.diary_word_limit = int_field(
             "diary_word_limit", cfg.diary_word_limit, minimum=80, maximum=2000
         )
-        cfg.live_refresh_seconds = int_field(
-            "live_refresh_seconds", cfg.live_refresh_seconds, minimum=30, maximum=86400
+        cfg.diary_segments = int_field("diary_segments", cfg.diary_segments, minimum=1, maximum=4)
+        cfg.diary_segment_chars = int_field(
+            "diary_segment_chars", cfg.diary_segment_chars, minimum=80, maximum=800
         )
         cfg.startup_backfill_days = int_field(
             "startup_backfill_days", cfg.startup_backfill_days, minimum=0, maximum=90
@@ -414,9 +489,32 @@ class ChronicleConfig:
             "search_snippet_limit", cfg.search_snippet_limit, minimum=20, maximum=2000
         )
         cfg.search_trigger_words = list_field("search_trigger_words", cfg.search_trigger_words)
+        cfg.semantic_enabled = bool_field("semantic_enabled", cfg.semantic_enabled)
+        cfg.semantic_cli = blankable_field("semantic_cli", cfg.semantic_cli)
+        cfg.semantic_vault = blankable_field("semantic_vault", cfg.semantic_vault)
+        cfg.semantic_project = blankable_field("semantic_project", cfg.semantic_project)
+        cfg.semantic_mode = enum_field(
+            "semantic_mode", cfg.semantic_mode, ("hybrid", "vector", "keyword")
+        )
+        cfg.semantic_timeout = float_field(
+            "semantic_timeout", cfg.semantic_timeout, minimum=5.0, maximum=600.0
+        )
+        cfg.semantic_sync_timeout = float_field(
+            "semantic_sync_timeout", cfg.semantic_sync_timeout, minimum=60.0, maximum=3600.0
+        )
+        cfg.semantic_page_size = int_field(
+            "semantic_page_size", cfg.semantic_page_size, minimum=1, maximum=200
+        )
+        cfg.semantic_snippet_limit = int_field(
+            "semantic_snippet_limit", cfg.semantic_snippet_limit, minimum=40, maximum=2000
+        )
         cfg.cat_diary_dir = str_field("cat_diary_dir", cfg.cat_diary_dir)
         cfg.cat_diary_word_limit = int_field(
             "cat_diary_word_limit", cfg.cat_diary_word_limit, minimum=50, maximum=5000
+        )
+        cfg.diary_segments = int_field("diary_segments", cfg.diary_segments, minimum=1, maximum=4)
+        cfg.diary_segment_chars = int_field(
+            "diary_segment_chars", cfg.diary_segment_chars, minimum=80, maximum=800
         )
         cfg.screening_page_size = int_field(
             "screening_page_size", cfg.screening_page_size, minimum=10, maximum=200
@@ -481,6 +579,9 @@ class ChronicleConfig:
         cfg.cat_diary_private_readable = bool_field(
             "cat_diary_private_readable", cfg.cat_diary_private_readable
         )
+        cfg.cat_diary_nudge_enabled = bool_field(
+            "cat_diary_nudge_enabled", cfg.cat_diary_nudge_enabled
+        )
         cfg.screening_enabled = bool_field("screening_enabled", cfg.screening_enabled)
         cfg.screening_auto_pause_on_catgirl = bool_field(
             "screening_auto_pause_on_catgirl", cfg.screening_auto_pause_on_catgirl
@@ -536,7 +637,6 @@ class ChronicleConfig:
             "capture_all_sources": self.capture_all_sources,
             "poll_memory_limit": self.poll_memory_limit,
             "poll_conversation_limit": self.poll_conversation_limit,
-            "live_refresh_seconds": self.live_refresh_seconds,
             "startup_backfill_days": self.startup_backfill_days,
             "compile_on_startup": self.compile_on_startup,
             "redact": list(self.redact),
@@ -546,10 +646,19 @@ class ChronicleConfig:
             "finalize_enabled": self.finalize_enabled,
             "master_name": self.master_name,
             "catgirl_name": self.catgirl_name,
+            "spirit_name": self.spirit_name,
+            "spirit_auto_reply": self.spirit_auto_reply,
+            "spirit_tier": self.spirit_tier,
             "diary_word_limit": self.diary_word_limit,
+            "diary_segments": self.diary_segments,
+            "diary_segment_chars": self.diary_segment_chars,
             "memo_enabled": self.memo_enabled,
             "memo_fetch_seconds": self.memo_fetch_seconds,
             "auto_title_from_memo": self.auto_title_from_memo,
+            "chapter_use_suggested_title": self.chapter_use_suggested_title,
+            "cards_run_limit": self.cards_run_limit,
+            "cards_daily_min": self.cards_daily_min,
+            "cards_daily_max": self.cards_daily_max,
             "memo_append_mode": self.memo_append_mode,
             "diary_source": self.diary_source,
             "search_default_days": self.search_default_days,
@@ -557,12 +666,22 @@ class ChronicleConfig:
             "search_snippet_limit": self.search_snippet_limit,
             "search_include_diary": self.search_include_diary,
             "search_trigger_words": list(self.search_trigger_words),
+            "semantic_enabled": self.semantic_enabled,
+            "semantic_cli": self.semantic_cli,
+            "semantic_vault": self.semantic_vault,
+            "semantic_project": self.semantic_project,
+            "semantic_mode": self.semantic_mode,
+            "semantic_timeout": self.semantic_timeout,
+            "semantic_sync_timeout": self.semantic_sync_timeout,
+            "semantic_page_size": self.semantic_page_size,
+            "semantic_snippet_limit": self.semantic_snippet_limit,
             "cat_diary_enabled": self.cat_diary_enabled,
             "cat_diary_dir": self.cat_diary_dir,
             "cat_diary_word_limit": self.cat_diary_word_limit,
             "cat_diary_default_visibility": self.cat_diary_default_visibility,
             "cat_diary_default_mood": self.cat_diary_default_mood,
             "cat_diary_private_readable": self.cat_diary_private_readable,
+            "cat_diary_nudge_enabled": self.cat_diary_nudge_enabled,
             "screening_enabled": self.screening_enabled,
             "screening_dir": self.screening_dir,
             "screening_page_size": self.screening_page_size,

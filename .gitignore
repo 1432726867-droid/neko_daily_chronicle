@@ -22,6 +22,9 @@ __pycache__/
 # 编辑器（.vscode 的 settings/tasks 是仓库标准配置，需要入库）
 .idea/
 
+# 拾光窗口宿主在仓库根目录留下的运行日志
+window_host.log
+
 # Python 环境
 .venv/
 venv/

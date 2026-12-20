@@ -1,4 +1,4 @@
-"""检查 Python / TSX 里用到的 i18n key 与 i18n/*.json 是否对得上。
+"""检查 Python 里用到的 i18n key 与 i18n/*.json 是否对得上。
 
 用法（在插件目录下）：
 
@@ -15,10 +15,10 @@ import re
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+# 浏览页 static/index.html 不读 i18n（中文硬编码），所以只需扫 Python 侧。
 SOURCE_FILES = [
     ROOT / "__init__.py",
     *sorted((ROOT / "routers").glob("*.py")),
-    ROOT / "ui" / "panel.tsx",
 ]
 LOCALES = ["zh-CN.json", "en.json"]
 KEY_PATTERNS = [re.compile(r'\btr\(\s*"([^"]+)"'), re.compile(r'\bt\(\s*"([^"]+)"')]

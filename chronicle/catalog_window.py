@@ -15,13 +15,33 @@ import queue
 import sys
 import threading
 import time
-import tkinter as tk
 from pathlib import Path
-from tkinter import font as tkfont
-from tkinter import ttk
 from typing import Any
 
 from . import catalog as catalog_mod
+
+
+class _LazyModule:
+    """按需加载模块：窗口没开、没建 Tk 对象之前不 import tkinter，省内存。"""
+
+    def __init__(self, name: str) -> None:
+        self._name = name
+        self._module: Any = None
+
+    def _load(self) -> Any:
+        if self._module is None:
+            import importlib
+
+            self._module = importlib.import_module(self._name)
+        return self._module
+
+    def __getattr__(self, item: str) -> Any:
+        return getattr(self._load(), item)
+
+
+tk = _LazyModule("tkinter")
+tkfont = _LazyModule("tkinter.font")
+ttk = _LazyModule("tkinter.ttk")
 
 BG = "#1d1218"
 PANEL = "#2b1a22"
@@ -350,6 +370,12 @@ class CatalogWindow:
             self._alive = False
             self._ready.set()
             self._clear_tk_refs()
+            try:
+                import gc
+
+                gc.collect()  # 窗口关闭后立刻回收 Tk 对象占用的内存
+            except Exception:  # noqa: BLE001
+                pass
 
     def _clear_tk_refs(self) -> None:
         """在 Tk 线程里清空所有 Tk 对象引用。

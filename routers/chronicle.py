@@ -36,6 +36,7 @@ class ChronicleRouter(PluginRouter):
             default="立刻从消息总线读一次，把还没落盘的对话补进当天记录。",
         ),
         llm_result_fields=["added", "polled"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_harvest_now(self, **_):
         result = await self.main_plugin._harvest_from_bus()
@@ -83,6 +84,7 @@ class ChronicleRouter(PluginRouter):
             },
         },
         llm_result_fields=["day", "turns", "chapter", "diary"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_build_day(
         self,
@@ -124,6 +126,7 @@ class ChronicleRouter(PluginRouter):
             },
         },
         llm_result_fields=["day", "turns", "chapter", "diary"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_build_today(self, with_diary: bool = False, **_):
         day = local_day_key()
@@ -165,6 +168,7 @@ class ChronicleRouter(PluginRouter):
         },
         timeout=600.0,
         llm_result_fields=["days", "failed"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_build_all(self, with_diary: bool = False, limit: int = 0, **_):
         if self.main_plugin.store is None:
@@ -222,6 +226,7 @@ class ChronicleRouter(PluginRouter):
             },
         },
         llm_result_fields=["day", "diary"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_generate_diary(self, date: str = "", **_):
         day = self.main_plugin._normalize_day(date) or local_day_key()
@@ -262,6 +267,7 @@ class ChronicleRouter(PluginRouter):
             "required": ["date", "index"],
         },
         llm_result_fields=["saved", "total", "date", "index"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_toggle_memory(self, date: str = "", index: int = 0, on: bool | None = None, **_):
         if self.main_plugin.store is None or self.main_plugin.memories is None:
@@ -291,6 +297,7 @@ class ChronicleRouter(PluginRouter):
         ),
         input_schema={"type": "object", "properties": {}},
         llm_result_fields=["count", "items"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_memories(self, **_):
         if self.main_plugin.memories is None:
@@ -313,6 +320,7 @@ class ChronicleRouter(PluginRouter):
         ),
         input_schema={"type": "object", "properties": {}},
         llm_result_fields=["day", "added", "tail"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_fetch_memo_now(self, **_):
         return Ok(await self.main_plugin._fetch_memo_once())
@@ -338,6 +346,7 @@ class ChronicleRouter(PluginRouter):
             },
         },
         llm_result_fields=["date", "saved"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_save_memo(self, date: str = "", text: str = "", **_):
         if self.main_plugin.store is None:
@@ -367,6 +376,7 @@ class ChronicleRouter(PluginRouter):
             },
         },
         llm_result_fields=["date", "saved"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_save_title(self, date: str = "", text: str = "", **_):
         if self.main_plugin.store is None:
@@ -399,6 +409,7 @@ class ChronicleRouter(PluginRouter):
             },
         },
         llm_result_fields=["date", "saved"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_save_diary(self, date: str = "", text: str = "", **_):
         if self.main_plugin.store is None:
@@ -421,6 +432,7 @@ class ChronicleRouter(PluginRouter):
             },
         },
         llm_result_fields=["date", "memo", "title", "diary"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_memo_state(self, date: str = "", **_):
         if self.main_plugin.store is None:
@@ -459,6 +471,7 @@ class ChronicleRouter(PluginRouter):
         },
         llm_result_fields=["date", "before_chars", "after_chars", "attempts"],
         timeout=120.0,
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_tidy_memo(self, date: str = "", text: str = "", **_):
         if self.main_plugin.store is None:
@@ -472,7 +485,7 @@ class ChronicleRouter(PluginRouter):
             return Err(
                 SdkError("还没有可用的模型配置，请先在「模型配置」里填写 API 地址和密钥")
             )
-        cleaned, error, attempts_used = await self.main_plugin._tidy_memo_content(day, memo_text)
+        cleaned, error, attempts_used, _sections = await self.main_plugin._tidy_memo_content(day, memo_text)
         if not cleaned:
             if error == "too_different":
                 return Err(
@@ -525,6 +538,7 @@ class ChronicleRouter(PluginRouter):
             },
         },
         llm_result_fields=["days"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_list_days(self, limit: int = 30, **_):
         if self.main_plugin.store is None:
@@ -546,16 +560,17 @@ class ChronicleRouter(PluginRouter):
         },
         # 正文可能很长，默认不塞进模型上下文；上面的 llm_result_fields 只放元信息
         llm_result_fields=["day", "exists", "chars"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_read_chapter(self, date: str = "", **_):
         if self.main_plugin.store is None:
             return Err(SdkError("插件尚未初始化完成"))
         day = self.main_plugin._normalize_day(date) or self.main_plugin._panel_day or local_day_key()
-        text = self.main_plugin.store.read_chapter(day)
+        text = await asyncio.to_thread(self.main_plugin._chapter_text, day)
         return Ok(
             {
                 "day": day,
-                "exists": text is not None,
+                "exists": bool(text),
                 "chars": len(text or ""),
                 "markdown": text or "",
                 "path": str(self.main_plugin.store.chapter_path(day)),
@@ -580,6 +595,7 @@ class ChronicleRouter(PluginRouter):
             },
         },
         llm_result_fields=["day", "exists", "chars"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_read_diary(self, date: str = "", **_):
         if self.main_plugin.store is None:
@@ -615,6 +631,7 @@ class ChronicleRouter(PluginRouter):
             "required": ["date"],
         },
         llm_result_fields=["selected"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_select_day(self, date: str = "", **_):
         day = self.main_plugin._normalize_day(date)
@@ -622,3 +639,116 @@ class ChronicleRouter(PluginRouter):
             return Err(SdkError("日期格式应为 YYYY-MM-DD"))
         self.main_plugin._panel_day = day
         return Ok({"selected": day})
+
+    # ── 历史积压补录（半小时一天，每天上限 10 天）──────────────────
+
+    @plugin_entry(
+        id="backfill_start",
+        name=tr("entries.backfillStart.name", default="开始补历史积压"),
+        description=tr(
+            "entries.backfillStart.description",
+            default=(
+                "把历史上还没整理好的日期排队补：每隔一段时间整理一天，"
+                "每天最多整理 10 天，队列空了自动停。"
+            ),
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "interval_minutes": {
+                    "type": "integer",
+                    "description": tr("fields.backfillInterval", default="每隔多少分钟整理一天"),
+                    "default": 30,
+                },
+                "limit_per_day": {
+                    "type": "integer",
+                    "description": tr("fields.backfillLimit", default="每天最多整理几天"),
+                    "default": 10,
+                },
+            },
+        },
+        llm_result_fields=["status", "pending"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
+    )
+    async def entry_backfill_start(
+        self, interval_minutes: int = 30, limit_per_day: int = 10, **_
+    ):
+        plugin = self.main_plugin
+        if plugin.store is None:
+            return Err(SdkError("插件尚未初始化完成"))
+        state = plugin.store.load_state()
+        job = plugin._load_backfill(state)
+        job["enabled"] = True
+        job["interval"] = max(60, int(interval_minutes or 30) * 60)
+        job["limit_per_day"] = max(1, int(limit_per_day or 10))
+        job["last_run_ts"] = 0.0
+        plugin._save_backfill(state, job)
+        pending = await asyncio.to_thread(plugin._backfill_candidates)
+        plugin.logger.info(
+            "历史补录已启动：间隔 {} 秒，每天上限 {} 天，待补 {} 天",
+            job["interval"], job["limit_per_day"], len(pending),
+        )
+        return Ok(
+            {
+                "status": "started",
+                "pending": len(pending),
+                "interval_minutes": job["interval"] // 60,
+                "limit_per_day": job["limit_per_day"],
+            }
+        )
+
+    @plugin_entry(
+        id="backfill_stop",
+        name=tr("entries.backfillStop.name", default="停止补历史积压"),
+        description=tr("entries.backfillStop.description", default="暂停历史积压队列，已完成的不会回退。"),
+        llm_result_fields=["status"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
+    )
+    async def entry_backfill_stop(self, **_):
+        plugin = self.main_plugin
+        if plugin.store is None:
+            return Err(SdkError("插件尚未初始化完成"))
+        state = plugin.store.load_state()
+        job = plugin._load_backfill(state)
+        job["enabled"] = False
+        plugin._save_backfill(state, job)
+        return Ok({"status": "stopped", "done": len(job.get("done") or [])})
+
+    @plugin_entry(
+        id="backfill_status",
+        name=tr("entries.backfillStatus.name", default="查看历史积压进度"),
+        description=tr(
+            "entries.backfillStatus.description",
+            default="看队列是否在跑、今天已经整理几天、还剩几天。",
+        ),
+        llm_result_fields=["status", "pending", "count_today"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
+    )
+    async def entry_backfill_status(self, **_):
+        plugin = self.main_plugin
+        if plugin.store is None:
+            return Err(SdkError("插件尚未初始化完成"))
+        state = plugin.store.load_state()
+        job = plugin._load_backfill(state)
+        pending = await asyncio.to_thread(plugin._backfill_candidates)
+        return Ok(
+            {
+                "status": "running" if job.get("enabled") else "stopped",
+                "pending": len(pending),
+                "count_today": int(job.get("count") or 0)
+                if job.get("count_date") == local_day_key()
+                else 0,
+                "limit_per_day": int(job.get("limit_per_day") or 10),
+                "interval_minutes": int(job.get("interval") or 1800) // 60,
+                "done": len(job.get("done") or []),
+                "next_in_seconds": max(
+                    0,
+                    int(
+                        float(job.get("interval") or 1800)
+                        - (time.time() - float(job.get("last_run_ts") or 0.0))
+                    ),
+                )
+                if job.get("last_run_ts")
+                else 0,
+            }
+        )

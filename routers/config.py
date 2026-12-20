@@ -28,6 +28,7 @@ class ConfigRouter(PluginRouter):
             default="查看已记录的天数、章节与日记数量、模型可用性和数据目录。",
         ),
         llm_result_fields=["days", "chapters", "diaries", "llm", "data_root"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_status(self, **_):
         if self.main_plugin.store is None:
@@ -53,6 +54,11 @@ class ConfigRouter(PluginRouter):
                 "suffix": self.main_plugin.cfg.copy_phrase_suffix,
             },
             "screening_enabled": bool(self.main_plugin.cfg.screening_enabled),
+            "spirit_name": (
+                self.main_plugin._spirit_name()
+                if hasattr(self.main_plugin, "_spirit_name")
+                else "叙白"
+            ),
             "config_warnings": list(self.main_plugin.cfg.warnings),
         }
 
@@ -74,6 +80,7 @@ class ConfigRouter(PluginRouter):
             },
         },
         llm_result_fields=["days", "memories", "status"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_dashboard_state(self, limit: int = 0, **_):
         if self.main_plugin.store is None:
@@ -107,6 +114,7 @@ class ConfigRouter(PluginRouter):
             default="解析当前配置的模型端点，并发送一条最小测试请求，报告模型是否真的可用。",
         ),
         llm_result_fields=["available", "reason", "detail"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_check_llm(self, **_):
         self.main_plugin._refresh_llm()
@@ -121,6 +129,7 @@ class ConfigRouter(PluginRouter):
             default="读取浏览页「模型配置」里的自定义模型列表与当前选中项。",
         ),
         llm_result_fields=["active", "models"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_list_models(self, **_):
         if self.main_plugin.store is None:
@@ -158,6 +167,7 @@ class ConfigRouter(PluginRouter):
             default="保存浏览页「模型配置」里的模型列表，并把选中项设为写日记所用模型。",
         ),
         llm_result_fields=["saved", "active", "count"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_save_models(self, models: Any = None, active: Any = None, **_):
         if self.main_plugin.store is None:
@@ -196,6 +206,7 @@ class ConfigRouter(PluginRouter):
             default="用指定模型的 API 地址与密钥请求 /models，列出该服务商下可用的模型 ID。",
         ),
         llm_result_fields=["available", "count"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_fetch_models(
         self, id: Any = None, base_url: Any = None, api_key: Any = None, **_
@@ -231,6 +242,7 @@ class ConfigRouter(PluginRouter):
             default="读取浏览页「插件配置」里的全部可编辑项与当前值（模型 API Key 不回传明文）。",
         ),
         llm_result_fields=["fields", "values", "has_llm_api_key"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_get_config(self, **_):
         fields = self.main_plugin._config_schema_fields()
@@ -259,6 +271,7 @@ class ConfigRouter(PluginRouter):
             default="把浏览页「插件配置」提交的改动写进 [chronicle] 配置段，保存后立即生效。",
         ),
         llm_result_fields=["saved", "changed", "warnings"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_save_config(self, values: Any = None, **_):
         if not isinstance(values, dict) or not values:

@@ -198,16 +198,16 @@ class ScreeningRouter(PluginRouter):
     def _cue_text(self, session: dict, rows: list[dict], scene_label: str) -> str:
         day = str(session.get("day") or "")
         cursor = int(session.get("cursor") or 0)
+        cfg = getattr(getattr(self, "main_plugin", None), "cfg", None)
+        master = str(getattr(cfg, "master_name", "") or "主人")
         lines = [
-            "放映厅 · 一起回顾",
+            f"{master}把放映停在这里了，想听你说说这一段：",
             f"日期：{day}",
             f"看到：第 {cursor} 条" + (f"（{scene_label}）" if scene_label else ""),
             "",
-            "刚才这一小段是：",
             reader_mod.describe_rows(rows),
             "",
-            "主人按下了暂停，想听你说说这一段。你想说什么就在聊天里自然地说；",
-            "留手记和继续放映都可以在放映厅界面操作。",
+            "想说什么就在聊天里自然地说；留手记和继续放映都可以在放映厅界面操作。",
         ]
         return "\n".join(line for line in lines if line is not None)
 
@@ -230,6 +230,7 @@ class ScreeningRouter(PluginRouter):
             },
         },
         llm_result_fields=["date", "total", "session", "progress", "scenes"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_screening_state(self, date: str = "", **_):
         plugin = self.main_plugin
@@ -267,6 +268,7 @@ class ScreeningRouter(PluginRouter):
             },
         },
         llm_result_fields=["date", "total", "items", "start", "progress"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_screening_read(
         self, date: str = "", start: int = 0, count: int = 0, **_
@@ -305,6 +307,7 @@ class ScreeningRouter(PluginRouter):
             },
         },
         llm_result_fields=["date", "total", "session", "progress", "items"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_screening_open(self, date: str = "", **_):
         plugin = self.main_plugin
@@ -379,6 +382,7 @@ class ScreeningRouter(PluginRouter):
             "required": ["action"],
         },
         llm_result_fields=["date", "session", "progress", "items", "changed", "ignored"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_screening_control(
         self,
@@ -476,6 +480,12 @@ class ScreeningRouter(PluginRouter):
                 self._save_and_return, day, session
             )
         self.main_plugin._screening_active_day = day
+        if act == "finish" and who_value != "catgirl":
+            # 看完这一场：叙白报一句幕，顺手把观后感的门递给她。
+            self.main_plugin._xubai_say(
+                f"{day} 这一场看完了。想留一篇观后感的话，调用 screening_reflection 就行。",
+                level="whisper",
+            )
         return Ok(
             self._payload(
                 day,
@@ -521,6 +531,7 @@ class ScreeningRouter(PluginRouter):
             "required": ["text"],
         },
         llm_result_fields=["date", "session", "progress", "items"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_screening_comment(
         self, date: str = "", text: str = "", index: int = 0, who: str = "catgirl", **_
@@ -564,6 +575,7 @@ class ScreeningRouter(PluginRouter):
             },
         },
         llm_result_fields=["date", "invited", "session", "progress"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_screening_invite(self, date: str = "", **_):
         error = self._require_ready()
@@ -596,7 +608,9 @@ class ScreeningRouter(PluginRouter):
         scenes = self._scenes(turns)
         progress = screening_mod.progress(session, total, scenes)
         cue = self._cue_text(session, rows, str(progress.get("scene_label") or ""))
-        invited = bool(await asyncio.to_thread(self.main_plugin._push_to_catgirl, cue, respond=True))
+        invited = bool(
+            await asyncio.to_thread(self.main_plugin._xubai_say, cue, level="speak")
+        )
         payload = self._payload(day, session, turns, include_rows=True)
         payload["invited"] = invited
         return Ok(payload)
@@ -623,6 +637,7 @@ class ScreeningRouter(PluginRouter):
             },
         },
         llm_result_fields=["date", "review", "generated", "progress"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_screening_reflection(
         self, date: str = "", regenerate: bool = False, **_
@@ -731,6 +746,7 @@ class ScreeningRouter(PluginRouter):
             },
         },
         llm_result_fields=["date", "cover", "progress"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_screening_set_cover(
         self, date: str = "", scene_no: int = 0, filename: str = "", **_

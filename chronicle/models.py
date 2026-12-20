@@ -14,8 +14,9 @@ from typing import Any, Iterable, Mapping
 ROLE_USER = "user"
 ROLE_ASSISTANT = "assistant"
 ROLE_SYSTEM = "system"
+ROLE_SPIRIT = "spirit"
 ROLE_UNKNOWN = "unknown"
-ROLES = (ROLE_USER, ROLE_ASSISTANT, ROLE_SYSTEM, ROLE_UNKNOWN)
+ROLES = (ROLE_USER, ROLE_ASSISTANT, ROLE_SYSTEM, ROLE_SPIRIT, ROLE_UNKNOWN)
 
 #: 去重时两条同内容消息允许的时间偏差（秒）。用于吸收“实时捕获”与
 #: “总线轮询补录”两条来源对同一条消息产生的时间戳差异。
@@ -150,8 +151,19 @@ class Turn:
         return not self.text
 
     def display_speaker(self, *, master_name: str = "主人", catgirl_name: str = "猫娘") -> str:
-        if self.speaker:
-            return self.speaker
+        raw = str(self.speaker or "").strip()
+        low = raw.lower()
+        # 内部代号归一成两个称呼；记录里本来就是人名的自定义说话人原样保留。
+        if low in ("human", "user", "master"):
+            return master_name
+        if low in ("ai", "assistant", "catgirl"):
+            return catgirl_name
+        if low == "system":
+            return "系统"
+        if raw and low != "unknown":
+            return raw
+        if self.role == ROLE_SPIRIT:
+            return "精灵"
         if self.role == ROLE_USER:
             return master_name
         if self.role == ROLE_ASSISTANT:

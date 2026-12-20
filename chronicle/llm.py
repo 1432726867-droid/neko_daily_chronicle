@@ -19,11 +19,18 @@ from __future__ import annotations
 
 import json
 import os
-import urllib.error
-import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
+
+
+def _urllib():
+    """惰性导入 urllib：只有真的调模型时才加载 ssl/http/email 那一串模块。"""
+
+    import urllib.error as urlerror
+    import urllib.request as urlrequest
+
+    return urlrequest, urlerror
 
 #: 免费代理的域名标记：出现即视为不可由插件直连。
 FREE_ROUTE_MARKERS = ("lanlan.tech",)
@@ -341,16 +348,27 @@ def chat_completion(
     timeout: float = 60.0,
     temperature: float = 0.4,
     logger: Any = None,
+    system: str | None = None,
+    meta: dict | None = None,
 ) -> tuple[str | None, str]:
-    """同步直连 OpenAI 兼容接口，返回 ``(文本, 原因)``；失败时文本为 None。"""
+    """同步直连 OpenAI 兼容接口，返回 ``(文本, 原因)``；失败时文本为 None。
+
+    ``system`` / ``prompt`` 的顺序就是请求里的前缀顺序：把**固定不变**的
+    人设、格式要求和当天素材放在前面，把**每次不同**的指令放在 ``prompt``
+    末尾，DeepSeek 的自动前缀缓存才能命中（命中部分按缓存价计费）。
+    """
 
     import socket
 
     url = _completion_url(endpoint.base_url)
+    messages: list[dict[str, str]] = []
+    if system:
+        messages.append({"role": "system", "content": system})
+    messages.append({"role": "user", "content": prompt})
     body = json.dumps(
         {
             "model": endpoint.model,
-            "messages": [{"role": "user", "content": prompt}],
+            "messages": messages,
             "temperature": temperature,
             "stream": False,
         }
@@ -360,11 +378,12 @@ def chat_completion(
     if endpoint.api_key:
         headers["Authorization"] = f"Bearer {endpoint.api_key}"
 
-    request = urllib.request.Request(url, data=body, method="POST", headers=headers)
+    urlrequest, urlerror = _urllib()
+    request = urlrequest.Request(url, data=body, method="POST", headers=headers)
     try:
-        with urllib.request.urlopen(request, timeout=float(timeout)) as response:
+        with urlrequest.urlopen(request, timeout=float(timeout)) as response:
             payload = json.loads(response.read().decode("utf-8", errors="replace"))
-    except urllib.error.HTTPError as exc:
+    except urlerror.HTTPError as exc:
         detail = ""
         try:
             detail = exc.read().decode("utf-8", errors="replace")[:200]
@@ -375,7 +394,7 @@ def chat_completion(
         return None, f"http_error:{exc.code}"
     except socket.timeout:
         return None, "timeout"
-    except urllib.error.URLError as exc:
+    except urlerror.URLError as exc:
         reason = str(getattr(exc, "reason", exc))
         if logger is not None:
             logger.warning("chat completion URLError: {}", reason)
@@ -387,6 +406,18 @@ def chat_completion(
 
     try:
         choices = payload.get("choices") if isinstance(payload, Mapping) else None
+        usage = payload.get("usage") if isinstance(payload, Mapping) else None
+        if isinstance(usage, Mapping):
+            detail = usage.get("prompt_tokens_details") or {}
+            cached = detail.get("cached_tokens") if isinstance(detail, Mapping) else None
+            if meta is not None:
+                meta["prompt_tokens"] = usage.get("prompt_tokens")
+                meta["completion_tokens"] = usage.get("completion_tokens")
+                meta["cached_tokens"] = cached or 0
+            if logger is not None and cached:
+                logger.debug(
+                    "模型前缀缓存命中：cached={}/{} prompt", cached, usage.get("prompt_tokens")
+                )
         if isinstance(choices, list) and choices:
             message = choices[0].get("message") if isinstance(choices[0], Mapping) else None
             if isinstance(message, Mapping):
@@ -420,6 +451,8 @@ async def achat_completion(
     timeout: float = 60.0,
     temperature: float = 0.4,
     logger: Any = None,
+    system: str | None = None,
+    meta: dict | None = None,
 ) -> tuple[str | None, str]:
     """异步包装：把阻塞的 urllib 调用丢到工作线程，不卡住事件循环。"""
 
@@ -432,6 +465,8 @@ async def achat_completion(
         timeout=timeout,
         temperature=temperature,
         logger=logger,
+        system=system,
+        meta=meta,
     )
 
 
@@ -461,6 +496,8 @@ async def achat_completion_with_retry(
     temperature: float = 0.4,
     logger: Any = None,
     retry_delay: float = 1.0,
+    system: str | None = None,
+    meta: dict | None = None,
 ) -> tuple[str | None, str, int]:
     """带重试的模型请求，返回 ``(文本, 原因, 实际尝试次数)``。
 
@@ -479,6 +516,8 @@ async def achat_completion_with_retry(
             timeout=timeout,
             temperature=temperature,
             logger=logger,
+            system=system,
+            meta=meta,
         )
         if text:
             return text, "", attempt
@@ -518,15 +557,16 @@ def list_available_models(endpoint: LlmEndpoint) -> tuple[list[str] | None, str]
     if endpoint.api_key:
         headers["Authorization"] = f"Bearer {endpoint.api_key}"
 
-    request = urllib.request.Request(url, headers=headers, method="GET")
+    urlrequest, urlerror = _urllib()
+    request = urlrequest.Request(url, headers=headers, method="GET")
     try:
-        with urllib.request.urlopen(request, timeout=20.0) as response:
+        with urlrequest.urlopen(request, timeout=20.0) as response:
             payload = json.loads(response.read().decode("utf-8", errors="replace"))
-    except urllib.error.HTTPError as exc:
+    except urlerror.HTTPError as exc:
         return None, f"http_error:{exc.code}"
     except (socket.timeout, TimeoutError):
         return None, "timeout"
-    except urllib.error.URLError:
+    except urlerror.URLError:
         return None, "http_error"
     except Exception:  # noqa: BLE001 - 任何异常都降级
         return None, "http_error"

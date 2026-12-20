@@ -16,6 +16,7 @@ from .. import (
     IMAGE_MAX_BYTES,
     IMAGE_MEMORY_MAX_CHARS,
     PLUGIN_ID,
+    _parse_photo_index,
 )
 from ..chronicle.models import local_day_key
 
@@ -46,6 +47,7 @@ class ImagesRouter(PluginRouter):
             },
         },
         llm_result_fields=["date", "count"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_list_images(self, date: str = "", limit: int = IMAGE_LIST_LIMIT, **_):
         if self.main_plugin.store is None:
@@ -70,6 +72,7 @@ class ImagesRouter(PluginRouter):
             },
             "required": ["date", "filename"],
         },
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_get_image_data(self, date: str = "", filename: str = "", **_):
         if self.main_plugin.store is None:
@@ -112,6 +115,7 @@ class ImagesRouter(PluginRouter):
             "required": ["date", "filename"],
         },
         llm_result_fields=["date", "filename"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_get_image_thumb(self, date: str = "", filename: str = "", **_):
         if self.main_plugin.store is None:
@@ -151,6 +155,7 @@ class ImagesRouter(PluginRouter):
             "required": ["data"],
         },
         llm_result_fields=["date", "count"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_upload_image(
         self, date: str = "", filename: str = "", data: str = "", **_
@@ -222,6 +227,7 @@ class ImagesRouter(PluginRouter):
             "required": ["filename"],
         },
         llm_result_fields=["date", "filename", "count"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_delete_image(self, date: str = "", filename: str = "", **_):
         if self.main_plugin.store is None:
@@ -264,6 +270,7 @@ class ImagesRouter(PluginRouter):
             "required": ["filename"],
         },
         llm_result_fields=["date", "filename", "saved"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_save_image_memory(
         self, date: str = "", filename: str = "", text: str = "", **_
@@ -295,7 +302,8 @@ class ImagesRouter(PluginRouter):
         description=tr(
             "entries.sendImageToCatgirl.description",
             default="把某一天的某张图片发到聊天里给猫娘看，并可选附带一段文字；"
-            "text 留空时自动带上这张图片已保存的图片记忆。",
+            "text 留空时自动带上这张图片已保存的图片记忆。"
+            "只给浏览页用（要精确的 date + filename）；按序号（第N张）拿照片请走 chronicle 工具的 send_image。",
         ),
         input_schema={
             "type": "object",
@@ -315,7 +323,7 @@ class ImagesRouter(PluginRouter):
             },
             "required": ["filename"],
         },
-        llm_result_fields=["date", "filename", "image_sent", "submitted"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_send_image_to_catgirl(
         self, date: str = "", filename: str = "", text: str = "", **_
@@ -324,6 +332,13 @@ class ImagesRouter(PluginRouter):
             return Err(SdkError("插件尚未初始化完成"))
         day = self.main_plugin._normalize_day(date) or self.main_plugin._panel_day or local_day_key()
         path = self.main_plugin._image_file(day, filename)
+        if path is None:
+            # 模型常把「第一张 / 第2张」直接当 filename 传进来：按当天序号兜底解析，
+            # 免得报错「图片不存在」再触发一轮失败通知。
+            items = await asyncio.to_thread(self.main_plugin._image_items, day)
+            pos = _parse_photo_index(filename, len(items))
+            if 1 <= pos <= len(items):
+                path = self.main_plugin._image_file(day, str(items[pos - 1].get("filename") or ""))
         if path is None:
             return Err(SdkError("图片不存在，可能已经被删除了"))
         note = str(text or "").strip() or self.main_plugin._read_image_memory(path)
@@ -337,11 +352,15 @@ class ImagesRouter(PluginRouter):
         if not parts:
             return Err(SdkError("图片读取失败，没能发送出去"))
 
+        # 图片要在聊天窗口里显示，所以不能走 _xubai_say 的隐身通道；
+        # 但「让她开口」仍然要占用同一个回合的出声名额，避免双回复。
+        speak = self.main_plugin._xubai_claim_speak()
+
         def _push() -> Any:
-            return self.main_plugin.push_message(
+            return self.main_plugin._push_message_compat(
                 source=PLUGIN_ID,
                 visibility=["chat"],
-                ai_behavior="respond",
+                ai_behavior="respond" if speak else "read",
                 parts=parts,
                 priority=5,
             )

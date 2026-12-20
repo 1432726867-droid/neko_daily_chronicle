@@ -60,8 +60,12 @@ diary_title_format = "{date} · 日记"
 keyword_top_n = 8
 highlight_top_n = 5
 diary_word_limit = 400          # 日记正文字数上限（本地第一人称日记按此截断）
+# 分段写日记：1 = 整篇一次生成；2~4 = 先出骨架再逐段写（共享同一素材前缀，命中前缀缓存）
+diary_segments = 3
+diary_segment_chars = 220       # 分段写时每段目标字数
 llm_max_chars = 24000           # 提示词里最多放多少字的对话原文
-llm_timeout_seconds = 60.0
+llm_timeout_seconds = 150.0     # 单次请求超时（慢模型上写长日记要留够时间）
+llm_retry_attempts = 3          # 请求失败后的重试次数上限（含第一次尝试）
 llm_temperature = 0.4
 # 日记正文来源：memor = 以备忘录为主、对话为辅（默认）；transcript = 只用原始对话
 diary_source = "memor"
@@ -76,6 +80,14 @@ diary_source = "memor"
 memo_enabled = true             # 是否抓取备忘录（固定每 30 分钟一次）
 auto_title_from_memo = true     # 无手动标题时，是否从备忘录取随机一条当章节标题
 memo_append_mode = "tail"       # 抓取策略：tail = 末段锚点定位（只追新增段，默认）| line = 逐行去重 | append = 整段追加
+chapter_use_suggested_title = true  # 用模型整理备忘录时顺带给出的章节标题（手写标题仍优先）
+
+# ── 记忆卡 ───────────────────────────────────────────────────────────
+# 手动点「生成」时一次最多落库几张，够了就停（剩下的下次再生成）。
+cards_run_limit = 5
+# 之后每天自动整理昨日备忘录时，顺带生成 1~2 张卡，避免一天堆太多。
+cards_daily_min = 1
+cards_daily_max = 2
 
 # ── 检索默认参数（猫娘调取「我说过…吗」）─────────────────────────────
 search_default_days = 365        # 往回查几天（默认扫一年，保证「我说过…吗」能命中）
@@ -83,6 +95,17 @@ search_default_limit = 8         # 最多返回几条
 search_snippet_limit = 120       # 命中片段长度
 search_include_diary = true      # 是否也翻章节/日记
 search_trigger_words = "我说过,我提过,是不是说过,之前说过"   # 提示词里的触发语（供模型参考，中文/英文逗号分隔）
+
+# ── 语义检索（basic-memory 旁挂，只给浏览页用；默认关闭，平时不常驻任何进程）──
+semantic_enabled = false            # 开启后浏览页出现「语义」检索入口
+semantic_cli = ""                   # 留空自动找 PATH 里的 basic-memory / bm
+semantic_vault = ""                 # 留空用 basic-memory 默认项目路径
+semantic_project = ""               # 留空用 basic-memory 默认项目
+semantic_mode = "hybrid"            # hybrid=关键词+向量，vector=纯向量，keyword=纯关键词
+semantic_timeout = 45.0             # 单次检索超时（秒）
+semantic_sync_timeout = 900.0       # 导出并重建索引的超时（秒）
+semantic_page_size = 20             # 返回条数
+semantic_snippet_limit = 160        # 命中片段长度
 
 # ── 猫娘日记（任务3）─────────────────────────────────────────────────
 cat_diary_enabled = true        # 是否允许猫娘自己写日记
@@ -92,6 +115,8 @@ cat_diary_default_visibility = "public"  # 默认可见性：public=公开，pri
 cat_diary_default_mood = "neutral"       # 默认心情：excited/happy/calm/tired/anxious/sad/angry/neutral
 # 私密日记是否可读：开启后浏览页/面板也会显示「仅自己可见」的日记；猫娘自己始终读得到
 cat_diary_private_readable = true
+# 「断更好几天」时让叙白催一句写日记。默认关闭：写不写由猫娘自己决定
+cat_diary_nudge_enabled = false
 
 # ── 复制短语（浏览页「点内容可复制序号」）────────────────────────────────
 # 点击一行内容会复制成一句可念给猫娘的话，拼法为：
@@ -113,7 +138,6 @@ poll_conversation_limit = 200   # 每次向对话总线要多少条轮次
 read_host_memory_store = true
 memory_store_limit = 200        # 每次最多读多少条（SQLite 取最新若干行）
 memory_store_character = ""     # 指定角色目录名；留空 = 自动选最近活跃的那个
-live_refresh_seconds = 300      # 多久刷新一次"今天"的章节
 compile_on_startup = true       # 启动时结算没写日记的日期
 startup_backfill_days = 3       # 启动时最多回补多少天
 finalize_enabled = true         # 是否在后台自动结算（过 0 点写前一天日记，不发提示）
@@ -121,6 +145,12 @@ finalize_enabled = true         # 是否在后台自动结算（过 0 点写前�
 # ── 称呼 ────────────────────────────────────────────────────────────
 master_name = "主人"
 catgirl_name = "猫娘"
+# 记录精灵的名字（默认「叙白」）：说话前缀、点名触发、记忆卡调用口令和猫娘入口描述都跟着它
+spirit_name = "叙白"
+# 叙白开口后是否让猫娘主动接话（默认 false：只挂进上下文，等主人下一次说话一起带进去）
+spirit_auto_reply = false
+# 叙白 / 猫娘档位：1=叙白模式（最省，口令全由叙白直出）；2=混合（默认，口令直出+猫娘也能调工具）；3=猫娘模式（叙白隐身，全靠猫娘自己调工具）
+spirit_tier = 2
 
 # ── 隐私 ────────────────────────────────────────────────────────────
 # 出现在对话里就会被替换成 ＊＊＊ 的字符串，例如 ["13800138000"]

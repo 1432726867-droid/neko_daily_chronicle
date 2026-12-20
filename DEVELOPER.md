@@ -7,7 +7,7 @@
 > 写明改了什么、为什么、影响哪些文件。别人靠这份记录才能接得上手。
 
 - 插件 ID / 目录名 / entry 包名：`neko_daily_chronicle`（三者必须一致）
-- 版本：`0.2.0`（改功能/改接口时递增）
+- 版本：`0.3.0`（改功能/改接口时递增）
 - 宿主：N.E.K.O（Electron 外壳 + 冻结的 Python 服务 `projectneko_server.exe`）
 - 插件服务器：默认 `http://127.0.0.1:48916`
 - 运行数据目录：`<用户数据根>/plugins/neko_daily_chronicle/data/`
@@ -36,7 +36,8 @@
 
 - 基于 `NekoPluginBase`，用装饰器：`@neko_plugin`、`@lifecycle`、`@message`、
   `@timer_interval`、`@plugin_entry`、`@ui.context` / `@ui.action`、`@llm_tool`。
-- Hosted UI 用 TSX：`ui/panel.tsx`，只从 `@neko/plugin-ui` 导入组件。
+- 界面只有静态浏览页：`static/index.html`（单文件内联 CSS + JS），地址 `/plugin/neko_daily_chronicle/ui/`。
+  0.2.0 起已移除 Hosted UI 的 `ui/panel.tsx`，不要再往里加 TSX。
 - **零第三方依赖**：模型直连用标准库 `urllib`；数据库是 SQLite（宿主 `self.db` 或用文件）。
 - 采集依赖宿主：`bus.memory`（用户消息）、`bus.conversations`、
   `host.store`（`<用户数据根>/memory/<角色>/time_indexed.db`，双方对话都在这里）。
@@ -80,6 +81,10 @@
 ## 5. 调用接口（全部入口）
 
 ### 5.1 运行时入口（Agent / 插件管理器 / 浏览页可调）
+
+> **完整 id 清单以 `KNOWLEDGE.md` §5 为准**（含记忆卡 `cards_*`、放映厅 `screening_*`、语义检索
+> `semantic_*`、图集 `*_image*`、配置 `*_config`/`*_models`、审计 `tool_calls`、补录 `backfill_*`）。
+> 下表只记参数较多的常用入口，新增入口时不必两处都写，改 KNOWLEDGE 那一份即可。
 
 | 入口 | 作用 | 关键参数 |
 | --- | --- | --- |
@@ -140,20 +145,20 @@
 | `@timer_interval` | `finalize_tick` (600s) | 定时 | 结算已结束日期的章节+日记+提示 |
 | `@timer_interval` | `memo_tick` (1800s) | 定时 | 抓宿主 system 备忘录 |
 | `@timer_interval` | `capsule_tick` (3600s) | 定时 | 每天设定时刻后检查到期胶囊，只提醒猫娘一次 |
+| `@timer_interval` | `backfill_tick` | 定时 | 历史补录：一个心跳整理一天，带日配额，失败不扣额度 |
 | `@message` | `capture_chat` (source=chat) | 聊天消息 | 实时接住每条消息（同步、不抛异常） |
 
 > 定时器间隔在**装饰器求值时固定**，因此是写死常量，不做配置；配置只控制
 > "要不要做"（如 `finalize_enabled`）与节奏阈值。
 
-### 5.4 Hosted UI
+### 5.4 界面
 
-- `@ui.context(id="dashboard")` → 面板 `props.state`：天数、日期列表、章节/自动日记/
-  猫娘日记正文、备忘录、模型状态（含 `probed` / `usable`）、文件位置、回忆录、
-  时间胶囊（未到期不带正文）。
-- `@ui.action`：`select_day`、`check_llm`、`harvest_now`、`build_day`、`build_today`、
-  `build_all`、`generate_diary`、`toggle_memory`、`save_memo`、`save_title`、
-  `save_diary`、`cat_write_diary`、`fetch_memo_now`、`capsule_write`。
-- 面板/浏览页的模型状态**以真实探测结果为准**：`probed=true` → 绿「可用」；
+- 只有一个界面：静态浏览页 `static/index.html`（`/plugin/neko_daily_chronicle/ui/`），
+  它通过 `/runs` 直接调 §5.1 的运行时入口，**不依赖** `@ui.context` / `@ui.action`
+  （这两个装饰器 0.2.0 起已不再使用，不要照着旧文档新增）。
+- `plugin.toml` 里 `[[plugin.ui.panel]]` 的 `id` 必须固定为 `main`，否则宿主会额外补一个
+  空的 legacy `main` 入口（见 `KNOWLEDGE.md` §9）。
+- 浏览页的模型状态**以真实探测结果为准**：`probed=true` → 绿「可用」；
   `probed=false` → 红「不可用（原因）」；未探测 → 橙「待检查」。不要用
   `available`（那只代表"配置了端点"）当"真能用"。
 
@@ -192,41 +197,10 @@
 
 ---
 
-## 7. 代码结构（接续开发前先读）
+## 7. 代码结构
 
-```
-neko_daily_chronicle/
-├── plugin.toml              # 清单 + [chronicle] 默认配置
-├── config.example.toml      # 用户运行配置模板
-├── config.schema.json       # 配置面板字段说明
-├── __init__.py              # 插件入口：生命周期、采集、定时器、LLM 工具、Hosted UI
-├── routers/                 # 按功能域拆分的 @plugin_entry（通过 self.main_plugin 访问状态）
-│   ├── config.py            # 状态、模型目录、插件配置
-│   ├── chronicle.py         # 章节、每日日记、备忘录、回忆录
-│   ├── cat_diary.py         # 猫娘自己的日记
-│   ├── images.py            # 章节图集
-│   ├── search.py            # 对话原文检索与补记
-│   └── capsule.py           # 时间胶囊（封存/列出/到期读取）
-├── chronicle/               # 纯逻辑核心（只依赖标准库，可独立测试）
-│   ├── models.py            # Turn 模型、时间/文本工具、去重键
-│   ├── config.py            # [chronicle] 配置解析与校验（含 copy_phrase_*）
-│   ├── chapter.py           # 章节编排（分场景、标时间、标说话人）
-│   ├── diary.py             # 自动日记：本地摘要 + 提示词 + 解析模型回复
-│   ├── harvest.py           # 宿主消息形态归一化（剥包装 + 跨来源去重 + 角色推断）
-│   ├── host_store.py        # 读宿主自己的对话存储（双方对话）
-│   ├── memory.py            # 收藏清单（data/memories.json）
-│   ├── reader.py            # 序号、按号取用、跨天检索（章节/界面/工具共用）
-│   ├── store.py             # JSONL 追加、去重、原子写、检索、目录页、猫娘日记
-│   └── llm.py               # 宿主配置定位 + 模型端点解析 + 直连 /chat/completions
-├── ui/panel.tsx             # Hosted UI 面板（模型状态诚实显示、日记切换、胶囊按钮）
-├── static/index.html        # 静态浏览页（复制序号短语可配置、模型状态徽标）
-├── docs/quickstart.md       # 面板里的「使用说明」
-├── i18n/zh-CN.json, en.json # 界面文案
-├── tests/                   # 182 个测试（纯逻辑 + 存储 + 入口冒烟）
-├── tools/                   # check_plugin / check_i18n / make_demo / package_plugin
-├── dist/                    # 打包产物（tools/package_plugin.py 生成）
-└── examples/                # 真实代码生成的示例章节/日记
-```
+目录树、"改某个功能该看哪个文件"、入口 id 全表、落盘布局都维护在 **`KNOWLEDGE.md`**（唯一事实来源：
+两张表写在一起必然逐渐失真，所以这里不再重复一份）。接手改动前先读那一页，本节只留几条不变的约定。
 
 **接续开发提示**：
 - 业务逻辑尽量放 `chronicle/` 纯函数模块，`__init__.py` 只做装配和装饰器绑定。
@@ -247,7 +221,7 @@ python tools/check_plugin.py
 # 2. i18n key 对齐
 python tools/check_i18n.py
 
-# 3. 单元测试 + 入口冒烟（182 个，纯标准库）
+# 3. 单元测试 + 入口冒烟（254 个，纯标准库）
 python -m unittest discover -s tests -t . -v
 
 # 4. 在真机里重载（改完源码必须 reload 才生效）
@@ -295,7 +269,20 @@ python tools/package_plugin.py    # 同步源码 → 调宿主打包 → 校验�
 
 | 日期 | 版本 | 改动摘要 | 涉及文件 |
 | --- | --- | --- | --- |
+| 2026-11-08 | 0.3.0 | **发布 stable**：版本号 `0.2.0` → `0.3.0`，把 0.2.0 以来累积的改动（拾光对话目录、语义检索、记忆卡与时间胶囊、放映厅、叙白分层与低功耗轮询、Tk 窗口宿主等）正式收口为稳定版；本次只改版本号与文档，运行逻辑无改动 | `plugin.toml`、`pyproject.toml`、`DEVELOPER.md`、`README.md` |
+| 2026-12-19 | 0.2.0 | **文案/清理**：①插件描述改为「赋予猫娘一只记录精灵……」；②`docs/quickstart.md` 按现有功能重写（浏览页 9 个页签、叙白三档与 L0 口令、照片/记忆卡、放映厅、拾光、时间胶囊、语义检索、后台任务与落盘目录）；③清掉 `voice.shy_line` 的重复定义、`memo_task` 的空参数、`build_material_block` / 爱妻日记里未使用的变量、未用导入；④`parse_love_diary_request` 改用正则剥「的/看看/念念/给我」尾巴（`strip` 多字符集合语义不清）；⑤`role` 推断的 `zip` 加 `strict=True`；⑥KNOWLEDGE/AGENTS 的规模数字与入口表同步（补 `catalog_open`、删已移除的 `get_turn`） | `plugin.toml`、`docs/quickstart.md`、`KNOWLEDGE.md`、`AGENTS.md`、`DEVELOPER.md`、`__init__.py`、`chronicle/voice.py`、`chronicle/tasks.py`、`chronicle/diary.py`、`chronicle/harvest.py`、`tests/test_memo_sections.py` |
+| 2026-12-18 | 0.2.0 | **功能**：①`chronicle` 工具描述三档（配置 `tool_description_tier`=1/2/3，默认 2；1 身份原文、2 +人设小抄与记忆句、3 +完整「调皮但可靠」人设与调用规则）；②叙白台词以 `（动作）台词` 写入当天 raw（`role=spirit`、`speaker=叙白`、`source=spirit`，不改旧记录），章节/日记/序号自然纳入；推给猫娘格式 `叙白（动作）台词`；③开场动作池 `voice.OPENERS`（≤10 汉字，按 exact/fuzzy/card/love_diary/diary_write/capsule/wake/empty/nudge 随机），避开最近用过与猫娘最近发言的括号动作；④L1 先调用判重：猫娘本轮先 `chronicle` 拿到同一条/同一张卡/同一天日记（180s 内）或她已说出原文，则叙白 L0 不再开口 | `__init__.py`、`chronicle/models.py`、`chronicle/voice.py`、`chronicle/config.py`、`config.schema.json`、`plugin.toml`、`config.example.toml`、`KNOWLEDGE.md`、`tests/test_xubai_l0.py`、`tests/test_entry_smoke.py` |
+| 2026-12-17 | 0.2.0 | **功能**：①叙白统一口吻「叙白开口道：」取代 `【叙白】`；精确条改为「{说话人}那天说过：「原文」」，模糊回忆改为「翻到啦——…说过」，心情调侃 `voice.tease_line` 统一最多一句；②新增配置 `spirit_auto_reply`（默认 false）：开启后叙白耳语用 `respond` 让猫娘主动接话；③叙白写日记 `_handle_spirit_diary_write`（叫叙白「记一下」→ 写进当天猫娘日记，条目带 `author=spirit/author_name`，Markdown 显示「✍ 叙白代笔」）；④插件描述更新为店主指定文案（小精灵设定/往事/代笔说明），保留完整动作清单；⑤低功耗三档：醒着 1s、打盹 3s（>5 分钟无对话）、睡觉 5s（变猫或 >30 分钟无对话），新消息/叫叙白立刻唤醒 | `__init__.py`、`chronicle/voice.py`、`chronicle/config.py`、`chronicle/store.py`、`config.schema.json`、`plugin.toml`、`config.example.toml`、`KNOWLEDGE.md`、`tests/test_xubai_l0.py`、`tests/test_entry_smoke.py` |
+| 2026-12-17 | 0.2.0 | **功能**：①点名调用支持省略「第」——句中提到精灵名（`spirit_name`，可改）+ 条数（日期可省）即走精确引用，如「叙白12月14号115条」；②日期缺省补全：缺年→今年、缺月→本月（「14号」）、缺日→当日（「12月」），`_normalize_day_text`/`_reference_day` 同步支持；③浏览页时间胶囊解锁日期改为年/月/日三框，年份输满 4 位自动跳月份、月份输满 2 位跳日 | `__init__.py`、`static/index.html`、`tests/test_xubai_l0.py`、`KNOWLEDGE.md` |
+| 2026-12-16 | 0.2.0 | **功能/优化**：①内存：拾光 Tk 仍在独立子进程运行，插件进程不开窗不加载 tkinter（`catalog_window.py` 改惰性 `_LazyModule`），`llm.py` 惰性 urllib、`meta_db.py` 惰性 zipfile、轮次缓存 16→8 天、关窗 `gc.collect()`；②审计升级：`tool_calls` 新增 `result` 摘要（命中/条数/序号/标题/口播预览）与全量参数摘要（查找类记 `query`，正文仍不落盘），浏览页展示参数与结果两行明细；③新增配置 `spirit_name`（默认「叙白」，1–12 字）：说话前缀、点名触发、记忆卡口令、`chronicle` 工具描述同步更新（`_sync_tool_description`），浏览页按钮/弹窗标题跟随；④记忆卡加稳定序号（按日期从早到晚 `#1..N`，卡片墙显示），支持「<精灵名> 记忆卡 序号/名称」口令与 `action=memory_card`（`index`/`text` 模糊：标题/别名→相似度→正文），`look` 也能翻记忆卡 | `chronicle/catalog_window.py`、`chronicle/llm.py`、`chronicle/meta_db.py`、`chronicle/reader.py`、`chronicle/store.py`、`chronicle/voice.py`、`chronicle/config.py`、`chronicle/memories.py`、`__init__.py`、`routers/config.py`、`routers/capsule.py`、`static/index.html`、`plugin.toml`、`config.example.toml`、`config.schema.json`、`KNOWLEDGE.md`、`tests/*` |
+| 2026-12-04 | 0.2.0 | **修复**：管理器里多出来的 `main` 入口——宿主会给带 `static/index.html` 的插件自动补 `id="main"` 的 legacy 静态入口（`surfaces` 里 `legacy_static_compat:true`），删 panel 也去不掉；把浏览页 panel 的 id 改为 `main` 后按 id 去重，只剩「对话编年史 · 浏览」。**调整**：记忆卡一轮最多落库 5 张（到量即停），每日整理昨日备忘录时自动生成 1~2 张；新增 `cards_run_limit` / `cards_daily_min` / `cards_daily_max` | `plugin.toml`、`config.example.toml`、`config.schema.json`、`chronicle/config.py`、`routers/memories.py`、`__init__.py`、`static/index.html`、`i18n/*.json`、`tests/*`、`AGENTS.md` |
 | 2026-11-29 | 0.2.0 | **精简**：删除 9 个未注册的 `tool_*` 包装（`tool_search_diary` / `tool_diary_stats` / `tool_diary_throwback` / 7 个 `tool_screening_*`）、只被它们使用的 `_compact_screening_payload`，以及 2 个未引用的 store 方法（`read_screening_review` / `has_cat_diary`）；清理 `.tmp-tests` 等缓存产物；新增 `AGENTS.md` 改动导航、`.gitignore` 补缓存目录 | `__init__.py`、`chronicle/store.py`、`routers/screening.py`、`tests/test_entry_smoke.py`、`.gitignore`、`AGENTS.md` |
+| 2026-12-01 | 0.2.0 | **修复**：宿主说「记录精灵连不上了」——其实是 Agent 把"记录精灵"当成 MCP 服务器名去 `mcp_adapter.call_tool`（该适配器 0 个服务器连接），同时她拿 `read_capsule` + `index=75` 查"第75条"导致 NOT_FOUND。插件侧：工具描述加「不是 MCP 服务」；`read_capsule` 带 `index` 时自动转成取对话原文第 N 条并附 `note`；带日期查不到胶囊时在 reason 里指路 `get_turn` / `look` | `__init__.py`、`tests/test_entry_smoke.py` |
+| 2026-12-01 | 0.2.0 | **体验**：日记改成「她想写就直接写」——新增 `_handle_diary_moment`，对话里出现约定/承诺/永远/第一次/纪念/生日/最喜欢这类时刻时，只耳语一句「想写就直接调用 write_diary，不用先问主人、也不必先宣告」并附最近 4 条原文（半小时一次）；`_handle_diary_intent` 文案同步改成"不用先问、写完想告诉再说"；`chronicle` 描述改成「想写就直接写，不必先问」 | `__init__.py`、`tests/test_entry_smoke.py` |
+| 2026-12-01 | 0.2.0 | **修复**：猫娘说「要记进日记」却不动笔时，插件现在会接住——`_handle_diary_intent` 识别「记进日记/记到日记/写日记/记日记/日记里记」，用 whisper 递一句「现在调用 chronicle（action=write_diary）」并把最近 4 条原话当素材；十分钟内只催一次。之前这句话对插件等于普通聊天，日记提醒里教的「说『记进日记』就行」完全落空 | `__init__.py`、`tests/test_entry_smoke.py` |
+| 2026-11-29 | 0.2.0 | **修复**：入口审计真的生效了——宿主持有的是"装饰那一刻"登记的函数对象，事后改类属性盖不到（重启后 `read_day` 没留记录，`data/tool_calls` 一直不存在）。改为在导入路由前把 `plugin_entry` 换成带审计的版本，注册时就包好；`_wrap_entry_audit` 删除；新增 `test_entry_calls_are_audited` | `__init__.py`、`tests/test_entry_smoke.py` |
+| 2026-11-29 | 0.2.0 | **体验**：叙白升级为「唯一说话人」——新增 `chronicle/voice.py`（文案池 + `stamp/spoken/merge`）与 `_xubai_say(text, level=silent/whisper/speak)`；所有递进猫娘上下文的内容统一走它，`speak` 每回合最多一次（`_xubai_claim_speak`），多余自动降级成 `read`，从结构上消除双回复；引用原文/回忆线索/每日日记/胶囊/日记提醒全部改成叙白口吻 | `chronicle/voice.py`、`__init__.py`、`routers/search.py`、`routers/capsule.py`、`routers/screening.py`、`routers/images.py`、`tests/test_entry_smoke.py` |
+| 2026-11-29 | 0.2.0 | **功能**：`chronicle` 新增 `action=look`——把主人口语问题（找记录/日记/照片/胶囊/章节/统计/回顾/忙不忙）在插件内拆成一次检索，用一句 `spoken` 回给她；常驻工具仍只有一个，多花约 10 tokens；「叙白」点名或出现「找找/有没有 + 记录/日记/照片…」时补一条兜底提示（两分钟节流）；放映厅结束与拾光开窗失败时叙白各报一句，拾光无 Tk 时退回文本检索 | `__init__.py`、`routers/screening.py` |
 | 2026-11-29 | 0.2.0 | **体验**：叙白查不到记录时不再返回 `Err`（宿主会弹「任务执行失败」），改为 `Ok` + 随机一句呆萌回复（`NOT_FOUND_REPLIES`）并带 `note`（当天共几条）；查到原文时附带 `spoken`——哥哥说的念作「哥哥说过「原文」」，猫娘自己说的念作「你说过「原文」」，她直接念一次即可 | `routers/search.py`、`tests/test_entry_smoke.py` |
 | 2026-11-29 | 0.2.0 | **修复**：主人点名「叙白」时的提示改回 `read`（原来 `respond=True` 会额外起一轮，出现「问叙白 → 再回一条」的双回复）；现在只注入一次，她在同一回合里调用工具作答 | `__init__.py` |
 | 2026-11-29 | 0.2.0 | **性能**：备忘录自动整理加失败熔断——`state["auto_tidy_fail"]` 按天记失败次数，同一天失败 2 次后整天跳过，避免每次重启都重烧 3 次超时；成功时清零 | `__init__.py` |

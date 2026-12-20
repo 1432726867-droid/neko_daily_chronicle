@@ -74,7 +74,7 @@ def build_prompt(
     lines = [
         f"你是「{catgirl}」，刚刚和{master}一起在放映厅回看了 {day} 的对话。",
         f"这一次看到第 {watched_to} 条（已经看到 {stats.total} 句，时间 {span or '未知'}）。",
-        "请写一篇「观后感」，写给主人看。",
+        f"请写一篇「观后感」，写给{master}看。",
         "要求：",
         "1. 用第一人称、猫娘自己的口吻，可以带一点自然的语气词；",
         "2. 只依据下面已经看到的对话和放映手记，不要编造没发生过的事；",
@@ -142,7 +142,7 @@ def local_review(
     if stats.keywords:
         words = "、".join(term for term, _ in stats.keywords[:5])
         lines.append(f"这一天留给我的关键词是：{words}。")
-    lines.append("下次还想和主人一起，从停下来的地方继续看下去喵～")
+    lines.append(f"下次还想和{master}一起，从停下来的地方继续看下去喵～")
     lines.append("")
     lines.append(LOCAL_MARK)
     return "\n".join(lines)

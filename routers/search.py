@@ -4,23 +4,23 @@ from __future__ import annotations
 
 import asyncio
 import random
+import threading
 import time
+from pathlib import Path
 
 from plugin.sdk.plugin import Err, Ok, SdkError, plugin_entry, tr, ui
 from plugin.sdk.shared.core.router import PluginRouter
 
 from .. import _parse_turn_index
+from ..chronicle import memo as memo_mod
+from ..chronicle import memories as memories_mod
 from ..chronicle import reader as reader_mod
+from ..chronicle import semantic as semantic_mod
+from ..chronicle import voice as voice_mod
 from ..chronicle.models import ROLE_USER, Turn, local_day_key
 
 #: 叙白翻不到记录时的呆萌回答，随机挑一条，避免宿主弹「任务执行失败」。
-NOT_FOUND_REPLIES = (
-    "唔……我没查到呢，这条好像躲起来了",
-    "没找到这条记录呢，是不是记错日期啦",
-    "咦？翻遍了也没看见这一条呀",
-    "呜……这一页记录本上没写这条呢",
-    "我戳了戳记录本，这条不在里面呢",
-)
+NOT_FOUND_REPLIES = voice_mod.EMPTY_LINES
 
 
 class SearchRouter(PluginRouter):
@@ -51,6 +51,7 @@ class SearchRouter(PluginRouter):
             },
         },
         llm_result_fields=["date", "items", "total"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_recent(self, count: int = 10, date: str = "", **_):
         if self.main_plugin.store is None:
@@ -76,29 +77,9 @@ class SearchRouter(PluginRouter):
         )
         return Ok({"date": day, "count": len(rows), "total": total, "items": rows})
 
-    @plugin_entry(
-        id="get_turn",
-        name=tr("entries.getTurn.name", default="按序号取一条对话"),
-        description=tr(
-            "entries.getTurn.description",
-            default="按当天序号取出某一条对话的原文。日期留空表示今天。",
-        ),
-        input_schema={
-            "type": "object",
-            "properties": {
-                "index": {
-                    "type": "integer",
-                    "description": tr("fields.index", default="当天第几条（从 1 开始）"),
-                },
-                "date": {
-                    "type": "string",
-                    "description": tr("fields.date", default="日期（YYYY-MM-DD，留空为今天）"),
-                },
-            },
-            "required": ["index"],
-        },
-        llm_result_fields=["index", "time", "speaker", "text", "date", "spoken", "found"],
-    )
+    # 故意不加 @plugin_entry：这个方法只给猫娘工具和内部直出用。
+    # 暴露成插件入口后，宿主后台代理会扫到并再调一次，然后必发「任务已完成」通知，
+    # 把猫娘叫起来多回一句；摘掉入口后后台代理就看不到、也不会再触发通知。
     async def entry_get_turn(self, index: int = 0, date: str = "", **_):
         if self.main_plugin.store is None:
             return Err(SdkError("插件尚未初始化完成"))
@@ -121,6 +102,41 @@ class SearchRouter(PluginRouter):
                 }
             )
         position, turn = found
+        # 本轮叙白已经可见地回答过这一条：入口（宿主后台代理）再来取只回短句，
+        # 不再把原文送第二遍，避免同一答案在上下文和聊天里重复。
+        # 后台代理的 _ctx 里带 latest_user_request，用请求原文比对，轮次号被别的消息顶掉也能拦住。
+        ctx = _.get("_ctx") if isinstance(_, dict) else None
+        request = ""
+        if isinstance(ctx, dict):
+            request = str(ctx.get("latest_user_request") or "")
+        from_tool = bool(_.get("_from_tool")) if isinstance(_, dict) else False
+        if not from_tool and self.main_plugin._spirit_answer_for(f"turn:{day}:{position}", request=request):
+            # 本轮叙白已经可见地回答过这一条：入口（宿主后台代理）再来取只回短句，
+            # 不再把原文送第二遍，避免同一答案在上下文和聊天里重复。
+            # 后台代理的 _ctx 里带 latest_user_request，用请求原文比对，轮次号被别的消息顶掉也能拦住。
+            return Ok(
+                {
+                    "date": day,
+                    "index": position,
+                    "total": len(turns),
+                    "found": True,
+                    "already_given": True,
+                    "spoken": "叙白这一轮已经回答过这一条了，直接接话就行。",
+                }
+            )
+        # 猫娘本轮已经用工具拿到过这条（L0 因此没开口）：后台代理再来取也只回短句。
+        # 猫娘自己的工具调用（_from_tool）不走这里，由 tool_get_turn 自己判重。
+        if not from_tool and self.main_plugin._l1_was_delivered(f"turn:{day}:{position}"):
+            return Ok(
+                {
+                    "date": day,
+                    "index": position,
+                    "total": len(turns),
+                    "found": True,
+                    "already_given": True,
+                    "spoken": "这一轮已经给过了，直接接话就行。",
+                }
+            )
         row = reader_mod.turn_row(
             position,
             turn,
@@ -131,7 +147,11 @@ class SearchRouter(PluginRouter):
         row["total"] = len(turns)
         row["found"] = True
         # 念原文的口吻：哥哥说的 → 「哥哥说过…」；猫娘自己说的 → 「你说过…」。
-        row["spoken"] = f"{'哥哥' if turn.role == ROLE_USER else '你'}说过「{row.get('text') or ''}」"
+        row["spoken"] = voice_mod.spoken(
+            row.get("text") or "",
+            from_master=turn.role == ROLE_USER,
+            master_name=self.main_plugin.cfg.master_name,
+        )
         return Ok(row)
 
     @plugin_entry(
@@ -161,6 +181,7 @@ class SearchRouter(PluginRouter):
             },
         },
         llm_result_fields=["date", "items", "total", "start"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_read_day(self, date: str = "", start: int = 1, count: int = 50, **_):
         if self.main_plugin.store is None:
@@ -217,6 +238,7 @@ class SearchRouter(PluginRouter):
             "required": ["query"],
         },
         llm_result_fields=["query", "count", "days_searched", "impressions", "results"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_search_chat(
         self,
@@ -263,6 +285,7 @@ class SearchRouter(PluginRouter):
             "required": ["query"],
         },
         llm_result_fields=["results", "count"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_search(self, query: str = "", limit: int = 10, **_):
         if self.main_plugin.store is None:
@@ -293,6 +316,7 @@ class SearchRouter(PluginRouter):
             "required": ["text"],
         },
         llm_result_fields=["added", "day"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_capture(self, text: str = "", role: str = "user", speaker: str = "", **_):
         content = str(text or "").strip()
@@ -300,7 +324,6 @@ class SearchRouter(PluginRouter):
             return Err(SdkError("text 不能为空"))
         turn = Turn(ts=time.time(), text=content, role=str(role or "user"), speaker=speaker, source="manual")
         added = self.main_plugin._ingest([turn])
-        await self.main_plugin._refresh_today_chapter(force=True)
         return Ok({"added": sum(added.values()), "day": turn.day})
 
     @plugin_entry(
@@ -321,8 +344,229 @@ class SearchRouter(PluginRouter):
             },
         },
         llm_result_fields=["available", "memory_keys", "conversation_keys", "detected", "errors"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_inspect_capture(self, sample: int = 2, **_):
         if self.main_plugin.store is None:
             return Err(SdkError("插件尚未初始化完成"))
         return Ok(await self.main_plugin._probe_bus(sample=int(sample or 2)))
+
+    # ── 语义检索 · basic-memory 旁挂（只给浏览页用，不进猫娘工具）────────
+    #
+    # 平时什么都不跑：只在浏览页点「同步索引」/发起语义检索时才起一次 bm 子进程。
+
+    def _semantic_plan(self) -> dict:
+        cfg = self.main_plugin.cfg
+        cli = semantic_mod.which_cli(getattr(cfg, "semantic_cli", ""))
+        vault = semantic_mod.resolve_vault(getattr(cfg, "semantic_vault", ""))
+        project = semantic_mod.resolve_project(getattr(cfg, "semantic_project", ""))
+        return {
+            "enabled": bool(getattr(cfg, "semantic_enabled", False)),
+            "cli": cli,
+            "vault": vault,
+            "project": project,
+        }
+
+    def _semantic_note_count(self, vault: str) -> int:
+        total = 0
+        for folder, _, _ in semantic_mod.NOTE_KINDS.values():
+            base = Path(vault) / semantic_mod.VAULT_SUBDIR / folder
+            if not base.is_dir():
+                continue
+            try:
+                total += sum(1 for _ in base.glob("*.md"))
+            except OSError:
+                continue
+        return total
+
+    @plugin_entry(
+        id="semantic_status",
+        name=tr("entries.semanticStatus.name", default="语义检索状态"),
+        description=tr(
+            "entries.semanticStatus.description",
+            default="看看 basic-memory 是否可用、库里有多少篇笔记、正在不在建索引。",
+        ),
+        input_schema={"type": "object", "properties": {}},
+        llm_result_fields=["enabled", "available", "notes", "indexing", "reason"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
+    )
+    async def entry_semantic_status(self, **_):
+        plan = self._semantic_plan()
+        job = getattr(self.main_plugin, "_semantic_job", None) or {}
+        notes = await asyncio.to_thread(self._semantic_note_count, plan["vault"]) if plan["vault"] else 0
+        reason = ""
+        if not plan["enabled"]:
+            reason = "disabled"
+        elif not plan["cli"]:
+            reason = "cli_not_found"
+        elif not plan["vault"]:
+            reason = "vault_not_found"
+        return Ok(
+            {
+                "enabled": plan["enabled"],
+                "available": not reason,
+                "reason": reason,
+                "cli": plan["cli"],
+                "vault": plan["vault"],
+                "project": plan["project"],
+                "notes": notes,
+                "semantic_index_enabled": semantic_mod.semantic_enabled_in_bm(),
+                "indexing": bool(job.get("running")),
+                "last": job.get("result") or {},
+            }
+        )
+
+    @plugin_entry(
+        id="semantic_sync",
+        name=tr("entries.semanticSync.name", default="同步语义索引"),
+        description=tr(
+            "entries.semanticSync.description",
+            default="把章节/日记/备忘录/猫娘日记（不含私密）导出到 basic-memory，并重建检索索引。",
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "full": {
+                    "type": "boolean",
+                    "description": tr("fields.full", default="true = 连向量一起全部重建（更慢）"),
+                    "default": False,
+                }
+            },
+        },
+        llm_result_fields=["started", "reason", "vault", "indexing"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
+    )
+    async def entry_semantic_sync(self, full: bool = False, **_):
+        plan = self._semantic_plan()
+        if not plan["enabled"]:
+            return Ok({"started": False, "reason": "disabled"})
+        if not plan["cli"]:
+            return Ok({"started": False, "reason": "cli_not_found"})
+        if not plan["vault"]:
+            return Ok({"started": False, "reason": "vault_not_found"})
+        job = getattr(self.main_plugin, "_semantic_job", None) or {}
+        if job.get("running"):
+            return Ok({"started": False, "reason": "already_running", "indexing": True})
+        self.main_plugin._semantic_job = {
+            "running": True,
+            "started": time.time(),
+            "result": {},
+        }
+        threading.Thread(
+            target=self._semantic_sync_worker, args=(plan, bool(full)), daemon=True
+        ).start()
+        return Ok(
+            {
+                "started": True,
+                "vault": plan["vault"],
+                "project": plan["project"],
+                "indexing": True,
+            }
+        )
+
+    def _semantic_sync_worker(self, plan: dict, full: bool) -> None:
+        """导出 + 重建索引。整段在后台线程里跑，浏览页轮询 status 就行。"""
+
+        state: dict = {"running": True, "started": time.time(), "result": {}}
+        plugin = self.main_plugin
+        try:
+            store = plugin.store
+            if store is None:
+                state["result"] = {"ok": False, "error": "插件尚未初始化完成"}
+                return
+            days = sorted(set(store.list_raw_days()) | set(store.list_cat_diary_days()))
+
+            def read_body(kind: str, day: str) -> str:
+                if kind == "chapter":
+                    # 语义导出只在内存里现排章节，不为它多写一份文件
+                    return plugin._chapter_text(day, write=False)
+                if kind == "diary":
+                    return store.read_diary(day) or ""
+                if kind == "memo":
+                    return memo_mod.read(store, day) or ""
+                if kind == "cat_diary":
+                    # 私密条目一律不导出（过滤口径仍在 store 层）
+                    return store.cat_diary_markdown(day, include_private=False) or ""
+                return ""
+
+            notes = semantic_mod.collect_notes(days, read_body)
+            counts = semantic_mod.export_notes(notes, plan["vault"])
+            # 记忆卡单独导出：一张卡一篇，草稿/归档/私密卡不出去
+            card_counts = {"written": 0, "unchanged": 0}
+            try:
+                cards = memories_mod.exportable(
+                    memories_mod.load(memories_mod.path_for(plugin.data_root))["cards"]
+                )
+                card_counts = semantic_mod.export_cards(cards, plan["vault"])
+            except Exception as exc:  # noqa: BLE001 - 卡片导出失败不影响正文同步
+                self.main_plugin.logger.warning("导出记忆卡失败：{}", exc)
+            index = semantic_mod.run_reindex(
+                plan["cli"],
+                plan["project"],
+                timeout=float(getattr(plugin.cfg, "semantic_sync_timeout", 900)),
+                full=full,
+            )
+            state["result"] = {
+                "ok": bool(index.get("ok")),
+                "days": len(days),
+                "notes": len(notes),
+                "written": counts.get("written", 0),
+                "unchanged": counts.get("unchanged", 0),
+                "cards": card_counts,
+                "reindex": index,
+                "finished_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            }
+        except Exception as exc:  # noqa: BLE001 - 后台线程不能把异常丢出去
+            state["result"] = {"ok": False, "error": str(exc)}
+        finally:
+            state["running"] = False
+            plugin._semantic_job = state
+
+    @plugin_entry(
+        id="semantic_search",
+        name=tr("entries.semanticSearch.name", default="语义检索"),
+        description=tr(
+            "entries.semanticSearch.description",
+            default="按意思在章节/日记里找（不要求出现原字），结果来自 basic-memory 的向量检索。",
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": tr("fields.query", default="要找的内容")},
+                "mode": {
+                    "type": "string",
+                    "enum": ["hybrid", "vector", "keyword"],
+                    "description": tr("fields.mode", default="混合/纯向量/纯关键词，留空用配置"),
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": tr("fields.searchLimit", default="最多返回几条（0 = 用插件配置）"),
+                    "default": 0,
+                },
+            },
+            "required": ["query"],
+        },
+        llm_result_fields=["query", "count", "reason", "results"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
+    )
+    async def entry_semantic_search(self, query: str = "", mode: str = "", limit: int = 0, **_):
+        text = str(query or "").strip()
+        if not text:
+            return Err(SdkError("query 不能为空"))
+        plan = self._semantic_plan()
+        if not plan["enabled"]:
+            return Ok({"available": False, "reason": "disabled", "count": 0, "results": []})
+        cfg = self.main_plugin.cfg
+        payload = await asyncio.to_thread(
+            semantic_mod.search,
+            text,
+            cli=plan["cli"],
+            project=plan["project"],
+            mode=str(mode or getattr(cfg, "semantic_mode", "hybrid") or "hybrid"),
+            page_size=int(limit or getattr(cfg, "semantic_page_size", 20)),
+            timeout=float(getattr(cfg, "semantic_timeout", 45)),
+            snippet_limit=int(getattr(cfg, "semantic_snippet_limit", 160)),
+        )
+        payload["enabled"] = True
+        payload.setdefault("count", len(payload.get("results") or []))
+        return Ok(payload)

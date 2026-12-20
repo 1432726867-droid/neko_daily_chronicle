@@ -43,6 +43,7 @@ class AuditRouter(PluginRouter):
                 },
             },
         },
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_tool_calls(self, date: str = "", limit: int = 200, **_):
         plugin = self.main_plugin

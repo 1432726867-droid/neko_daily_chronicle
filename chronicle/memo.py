@@ -1,88 +1,221 @@
-"""每日备忘录与章节标题：按天存进章节目录，支持"只追加新增部分"、可修改。
+"""每日备忘录与章节标题：存进 ``store.db``，支持"只追加新增部分"、可修改。
 
-文件放 ``chapters/`` 目录，和当天章节并列：
-
-* ``备忘录-<日期>.md``   —— 抓取到的"先前对话的备忘录"新增段，逐条追加
-* ``章节标题-<日期>.txt`` —— 可覆盖的今日章节标题（留空则自动从备忘录取随机一条）
+旧版是一天一个文件（``备忘录-<日期>.md`` / ``章节标题-<日期>.txt`` /
+``备忘录-<日期>.tidied.json``），现在统一由 :class:`chronicle.meta_db.MetaDB`
+保管；第一次打开时会自动把旧文件搬进库里、备份后删除。
 """
 
 from __future__ import annotations
 
-import json
+import difflib
 import random
 import re
-from pathlib import Path
 
 from .store import ChronicleStore
-
-MEMO_PREFIX = "备忘录-"
-TITLE_PREFIX = "章节标题-"
-MEMO_SUFFIX = ".md"
-TITLE_SUFFIX = ".txt"
-TIDY_MARK_SUFFIX = ".tidied.json"
-
-#: 宿主 ``recent.json`` 里 system 备忘录的标志语
-SYSTEM_MEMO_MARK = "先前对话的备忘录"
 
 #: 自动标题的最大长度（截断到一行，避免标题过长）
 TITLE_MAX_CHARS = 24
 
+#: 备忘录的两个分区标题。当天第一条（宿主快照）进「前情提要」，之后按对话生成的记录进「当天记录」。
+PREFACE_HEAD = "【前情提要】"
+RECORDS_HEAD = "【当天记录】"
 
-def memo_path(store: ChronicleStore, day: str) -> Path:
-    return store.chapters_dir / f"{MEMO_PREFIX}{day}{MEMO_SUFFIX}"
+_PUNCT_RE = re.compile(r"[\s\u3000，。、；：！？,.;:!?—\-…“”\"'‘’（）()【】\[\]《》<>｜|]+")
+_BULLET_RE = re.compile(r"^(?:[-•·*]|\d+[.、)）])\s*")
 
 
-def title_path(store: ChronicleStore, day: str) -> Path:
-    return store.chapters_dir / f"{TITLE_PREFIX}{day}{TITLE_SUFFIX}"
+def has_sections(text: str) -> bool:
+    """新版备忘录（带【前情提要】/【当天记录】标题）返回 True；旧数据是 False。"""
+
+    raw = str(text or "")
+    return PREFACE_HEAD in raw or RECORDS_HEAD in raw
 
 
-def tidy_mark_path(store: ChronicleStore, day: str) -> Path:
-    return store.chapters_dir / f"{MEMO_PREFIX}{day}{TIDY_MARK_SUFFIX}"
+def split_sections(text: str) -> tuple[str, str]:
+    """拆成 ``(前情提要, 当天记录)``；旧格式（没有标题）返回 ``("", 原文)``。"""
+
+    raw = str(text or "").strip()
+    if not raw:
+        return "", ""
+    if not has_sections(raw):
+        return "", raw
+    preface: list[str] = []
+    records: list[str] = []
+    current = "records"
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if stripped == PREFACE_HEAD:
+            current = "preface"
+            continue
+        if stripped == RECORDS_HEAD:
+            current = "records"
+            continue
+        if current == "preface":
+            preface.append(line)
+        else:
+            records.append(line)
+    return "\n".join(preface).strip(), "\n".join(records).strip()
+
+
+def compose(preface: str, records: str) -> str:
+    """把两个分区拼回一份备忘录文本。"""
+
+    parts: list[str] = []
+    head = str(preface or "").strip()
+    body = str(records or "").strip()
+    if head:
+        parts.append(PREFACE_HEAD + "\n" + head)
+    if body:
+        parts.append(RECORDS_HEAD + "\n" + body)
+    return "\n\n".join(parts)
+
+
+def _norm_unit(text: str) -> str:
+    return _PUNCT_RE.sub("", str(text or "")).lower()
+
+
+def _split_units(text: str) -> list[str]:
+    """按行与句末标点切成句子，太短的碎片不算一条。"""
+
+    out: list[str] = []
+    for line in str(text or "").splitlines():
+        for unit in re.split(r"(?<=[。！？!?；;])", line):
+            piece = unit.strip()
+            if len(_norm_unit(piece)) >= 6:
+                out.append(piece)
+    return out
+
+
+def _is_duplicate(norm: str, seen: list[str], threshold: float = 0.82) -> bool:
+    """归一化后相同/包含，或字面相似度 ≥ ``threshold``，就算重复。"""
+
+    if not norm:
+        return True
+    for other in seen:
+        if not other:
+            continue
+        if norm in other or other in norm:
+            return True
+        if abs(len(other) - len(norm)) > max(len(other), len(norm)) * 0.5:
+            continue
+        matcher = difflib.SequenceMatcher(None, norm, other)
+        if matcher.real_quick_ratio() < threshold or matcher.quick_ratio() < threshold:
+            continue
+        if matcher.ratio() >= threshold:
+            return True
+    return False
+
+
+def _record_lines(entries) -> list[str]:
+    """把模型输出/宿主快照清洗成纯条目正文（去标题行、去条目前缀与序号）。"""
+
+    text = entries if isinstance(entries, str) else "\n".join(str(item) for item in entries)
+    out: list[str] = []
+    for line in str(text or "").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped in (PREFACE_HEAD, RECORDS_HEAD):
+            continue
+        stripped = _BULLET_RE.sub("", stripped).strip()
+        if stripped:
+            out.append(stripped)
+    return out
+
+
+def write_preface(store: ChronicleStore, day: str, text: str) -> dict:
+    """当天**第一次**抓到宿主备忘录 → 存为「前情提要」；已有内容一律不覆盖。"""
+
+    raw = str(text or "").strip()
+    if not raw:
+        return {"added": False, "reason": "empty"}
+    if read(store, day).strip():
+        return {"added": False, "reason": "exists"}
+    write(store, day, compose(raw, ""))
+    return {"added": True, "section": "preface", "chars": len(raw)}
+
+
+def append_records(store: ChronicleStore, day: str, entries) -> dict:
+    """把条目追加进「当天记录」：与前情提要、已有记录去重后再追加，结构保持不变。"""
+
+    lines = _record_lines(entries)
+    if not lines:
+        return {"added": False, "reason": "empty"}
+    existing = read(store, day).strip()
+    preface, records = split_sections(existing)
+    seen: list[str] = [_norm_unit(unit) for unit in _split_units(preface)]
+    seen.extend(_norm_unit(item) for item in _record_lines(records))
+    kept: list[str] = []
+    for line in lines:
+        norm = _norm_unit(line)
+        if _is_duplicate(norm, seen):
+            continue
+        seen.append(norm)
+        kept.append(line)
+    if not kept:
+        return {"added": False, "reason": "unchanged"}
+    block = "\n".join("- " + item for item in kept)
+    merged = (records + "\n" + block).strip() if records else block
+    write(store, day, compose(preface, merged))
+    return {"added": True, "lines": kept, "tail": block}
+
+
+def append_deduped(store: ChronicleStore, day: str, new_text: str) -> dict:
+    """无模型兜底：把宿主快照里**真正新出现**的句子去重后追加进「当天记录」。
+
+    宿主的 system 备忘录是一整段会被反复改写的摘要，直接追加必然堆积重复副本；
+    这里按句比对（归一化后包含 / 字面相似度），只有没见过的句子才进备忘录。
+    """
+
+    raw = str(new_text or "").strip()
+    if not raw:
+        return {"added": False, "reason": "empty"}
+    existing = read(store, day).strip()
+    preface, records = split_sections(existing)
+    seen: list[str] = [_norm_unit(unit) for unit in _split_units(preface)]
+    seen.extend(_norm_unit(unit) for unit in _split_units(records))
+    kept: list[str] = []
+    for unit in _split_units(raw):
+        norm = _norm_unit(unit)
+        if _is_duplicate(norm, seen):
+            continue
+        seen.append(norm)
+        kept.append(unit)
+    if not kept:
+        return {"added": False, "reason": "unchanged"}
+    if not has_sections(existing):
+        # 旧格式（升级当天已有的）保持无分区标题：不然会被当成新格式，从 0 游标把整天重总结一遍
+        block = "\n".join("- " + item for item in kept)
+        write(store, day, (existing + "\n" + block).strip())
+        return {"added": True, "lines": kept, "tail": block, "fallback": True}
+    result = append_records(store, day, kept)
+    result["fallback"] = True
+    return result
 
 
 def read(store: ChronicleStore, day: str) -> str:
     """读当天备忘录的已存内容（空则 ``""``）。"""
 
-    return store.read_text(memo_path(store, day)) or ""
+    return store.meta.memo_get(day)
 
 
 def write(store: ChronicleStore, day: str, text: str) -> None:
     """整体写回（界面"保存"时用；会覆盖）。写入后旧的"已整理"标记失效。"""
 
-    with store._lock:
-        store._atomic_write(memo_path(store, day), text)
+    store.meta.memo_set(day, text)
     clear_tidy_mark(store, day)
 
 
 def read_tidy_mark(store: ChronicleStore, day: str) -> str:
     """读当天最近一次"整理备忘录"的时间；没有标记返回 ``""``。"""
 
-    raw = (store.read_text(tidy_mark_path(store, day)) or "").strip()
-    if not raw:
-        return ""
-    try:
-        data = json.loads(raw)
-    except (TypeError, ValueError):
-        return raw
-    if isinstance(data, dict):
-        return str(data.get("tidied_at") or "").strip()
-    return ""
+    return store.meta.tidy_get(day)
 
 
 def write_tidy_mark(store: ChronicleStore, day: str, tidied_at: str) -> None:
-    with store._lock:
-        store._atomic_write(
-            tidy_mark_path(store, day),
-            json.dumps({"tidied_at": tidied_at}, ensure_ascii=False),
-        )
+    store.meta.tidy_set(day, tidied_at)
 
 
 def clear_tidy_mark(store: ChronicleStore, day: str) -> None:
-    with store._lock:
-        try:
-            tidy_mark_path(store, day).unlink(missing_ok=True)
-        except OSError:
-            pass
+    store.meta.tidy_clear(day)
 
 
 def append_new(store: ChronicleStore, day: str, new_text: str, *, mode: str = "tail") -> dict:
@@ -175,12 +308,11 @@ def _append_prefix(
 
 
 def read_title(store: ChronicleStore, day: str) -> str:
-    return (store.read_text(title_path(store, day)) or "").strip()
+    return store.meta.title_get(day).strip()
 
 
 def write_title(store: ChronicleStore, day: str, text: str) -> None:
-    with store._lock:
-        store._atomic_write(title_path(store, day), (text or "").strip())
+    store.meta.title_set(day, (text or "").strip())
 
 
 def _compact(line: str, limit: int = TITLE_MAX_CHARS) -> str:
@@ -194,7 +326,15 @@ def random_title(store: ChronicleStore, day: str, *, default: str = "") -> str:
     """从当天备忘录取一条随机非空行当标题；没有则返回 ``default``。"""
 
     text = read(store, day)
-    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    # 只从「当天记录」里挑（旧格式整篇都算）；跳过分区标题与前情提要
+    preface, records = split_sections(text)
+    source = records if has_sections(text) else text
+    lines = [
+        _BULLET_RE.sub("", ln.strip()).strip()
+        for ln in source.splitlines()
+        if ln.strip() and ln.strip() not in (PREFACE_HEAD, RECORDS_HEAD)
+    ]
+    lines = [ln for ln in lines if ln]
     if not lines:
         return default
     return _compact(random.choice(lines))
@@ -206,12 +346,15 @@ def effective_title(
     *,
     auto_from_memo: bool,
     default: str,
+    suggested: str = "",
 ) -> str:
-    """今日章节标题：用户设置的非空则优先；否则按配置从备忘录随机取；再否则默认。"""
+    """今日章节标题：用户设置 > 模型建议 > 从备忘录取随机一条 > 默认格式。"""
 
     manual = read_title(store, day)
     if manual:
         return manual
+    if suggested:
+        return _compact(suggested)
     if auto_from_memo:
         picked = random_title(store, day)
         if picked:
@@ -220,24 +363,23 @@ def effective_title(
 
 
 __all__ = [
-    "MEMO_PREFIX",
-    "MEMO_SUFFIX",
-    "SYSTEM_MEMO_MARK",
-    "TIDY_MARK_SUFFIX",
+    "PREFACE_HEAD",
+    "RECORDS_HEAD",
     "TITLE_MAX_CHARS",
-    "TITLE_PREFIX",
-    "TITLE_SUFFIX",
+    "append_deduped",
     "append_new",
+    "append_records",
     "clear_tidy_mark",
+    "compose",
     "effective_title",
-    "memo_path",
+    "has_sections",
     "random_title",
     "read",
     "read_title",
     "read_tidy_mark",
-    "tidy_mark_path",
-    "title_path",
+    "split_sections",
     "write",
+    "write_preface",
     "write_tidy_mark",
     "write_title",
 ]

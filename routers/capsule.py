@@ -52,6 +52,7 @@ class CapsuleRouter(PluginRouter):
             "required": ["text", "unlock_date"],
         },
         llm_result_fields=["id", "unlock_day", "chars", "locked"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_capsule_write(self, text: str = "", unlock_date: str = "", **_):
         plugin = self.main_plugin
@@ -103,6 +104,7 @@ class CapsuleRouter(PluginRouter):
             "due_today",
             "items",
         ],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_capsule_list(
         self, limit: int = 50, include_locked: bool = True, author: str = "", **_
@@ -167,6 +169,7 @@ class CapsuleRouter(PluginRouter):
             },
         },
         llm_result_fields=["catgirl_count", "pushed", "unlock_day"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_capsule_nudge(self, unlock_date: str = "", **_):
         plugin = self.main_plugin
@@ -192,24 +195,30 @@ class CapsuleRouter(PluginRouter):
                     break
                 stamp += 86400
                 day = time.strftime("%Y-%m-%d", time.localtime(stamp))
+        master = str(getattr(plugin.cfg, "master_name", "") or "主人")
         if hers:
             existing = "、".join(
                 str(item.get("unlock_day") or "") for item in hers[:3]
             )
             message = (
-                f"【叙白】主人让我来提醒你：你已经封存过 {len(hers)} 枚胶囊（解锁日：{existing}），"
+                f"{master}让我来提醒你：你已经封存过 {len(hers)} 枚胶囊（解锁日：{existing}），"
                 "这次可以再封一枚新的——但不是嘴上说「写好了」就算数。"
-                "现在调用 chronicle（action=write_capsule）写一枚，以你自己的口吻写给未来的主人和自己，"
-                f"解锁日填 {day}。写完把返回的 unlock_day 和 id 告诉主人。"
+                f"现在调用 chronicle（action=write_capsule）写一枚，以你自己的口吻写给未来的{master}和自己，"
+                f"解锁日填 {day}。写完把返回的 unlock_day 和 id 告诉{master}。"
             )
         else:
-            message = (
-                "【叙白】我是叙白，刚替你翻过胶囊目录：你还没有封存过任何时间胶囊，"
-                "那枚 master 是主人写的，不是你的。"
-                "现在调用 chronicle（action=write_capsule）补写一枚，以你自己的口吻写给未来的主人和自己，"
-                f"解锁日填 {day}。写完把返回的 unlock_day 告诉主人。"
+            spirit = (
+                plugin._spirit_name()
+                if hasattr(plugin, "_spirit_name")
+                else "叙白"
             )
-        pushed = plugin._push_to_catgirl(message, respond=True)
+            message = (
+                f"我是{spirit}，刚替你翻过胶囊目录：你还没有封存过任何时间胶囊，"
+                f"那枚 master 是{master}写的，不是你的。"
+                f"现在调用 chronicle（action=write_capsule）补写一枚，以你自己的口吻写给未来的{master}和自己，"
+                f"解锁日填 {day}。写完把返回的 unlock_day 告诉{master}。"
+            )
+        pushed = plugin._xubai_say(message, level="speak")
         return Ok(
             {
                 "catgirl_count": counts["catgirl"],
@@ -242,6 +251,7 @@ class CapsuleRouter(PluginRouter):
             },
         },
         llm_result_fields=["count", "items"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_capsule_read(self, id: str = "", date: str = "", **_):
         plugin = self.main_plugin

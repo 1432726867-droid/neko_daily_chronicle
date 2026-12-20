@@ -3,10 +3,11 @@
 目录布局（相对于插件 data 目录）::
 
     raw/2026-10-06.jsonl      原始记录，只追加、不修改 —— 唯一的事实来源
-    chapters/2026-10-06.md    小说式章节
+    chapters/2026-10-06.md    小说式章节（按需生成，读到才落盘）
     chapters/README.md        章节目录
     diary/2026-10-06.md       日记总结
     diary/README.md           日记目录
+    store.db                  备忘录 / 章节标题 / 猫娘日记条目（SQLite）
     state.json                运行状态（已结算的日期等）
 
 原始记录先行、章节与日记随后重新生成，因此改配置或换模型后可以随时
@@ -30,6 +31,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
 from .chapter import build_index
+from .meta_db import MetaDB
 from .diary import (
     CAT_DIARY_VISIBILITY_LABELS,
     MOODS,
@@ -52,12 +54,11 @@ MARKDOWN_SUFFIX = ".md"
 #: 按天缓存（轮次/去重指纹/条数）最多保留多少天。超出就淘汰最久未用的那天，
 #: 避免常年运行后把所有日期的全文一直留在内存里；被淘汰后下次读取会重新解析文件，
 #: 结果不变，只是慢一点。
-DAY_CACHE_LIMIT = 16
+DAY_CACHE_LIMIT = 8
 
-#: 猫娘日记的条目化存储：每天一个 JSON（真正的数据源），Markdown 只是生成视图。
+#: 猫娘日记的旧条目化存储：每天一个 JSON（首次打开时迁入 store.db）
 CAT_ENTRY_DIR_NAME = ".entries"
 CAT_ENTRY_SUFFIX = ".json"
-CAT_ENTRY_VERSION = 1
 
 #: 条目在 Markdown 里的元信息行：``> ✎ 13:52 ｜ 😊 开心 ｜ 标签：日常 · 写日记 ｜ 🔒 仅自己可见``
 CAT_STAMP_RE = re.compile(r"^>\s*✎\s*([0-2]?\d:[0-5]\d)\s*(?:｜\s*(.*))?$")
@@ -92,6 +93,11 @@ class ChronicleStore:
         # 放映厅：每天的观看位置与手记，没有对话原文的副本
         self.screening_dir = self.root / str(getattr(config, "screening_dir", "screenings"))
         self.state_path = self.root / "state.json"
+        #: 备忘录 / 章节标题 / 猫娘日记条目统一存在一个 SQLite（旧文件首次打开时迁入）
+        self.meta = MetaDB(self.root / "store.db")
+        #: 最近一次旧文件迁移的结果（供启动日志展示）
+        self.meta_migration: dict = {}
+        self._meta_migrated = False
         self._lock = threading.RLock()
         self._seen: OrderedDict[str, set[str]] = OrderedDict()
         self._turn_cache: OrderedDict[str, list[Turn]] = OrderedDict()
@@ -101,9 +107,8 @@ class ChronicleStore:
         #: 只保留最近若干天（与 ``_seen`` 同一上限），否则长期运行会按天无限增长。
         self._text_index: OrderedDict[str, dict[str, list[tuple[str, float]]]] = OrderedDict()
         #: 目录扫描缓存：签名（文件名 + mtime + 大小）→ 日期列表。
-        #: 面板/检索会反复问"有哪些天"，缓存后就不必每次重扫、重解析猫娘日记 JSON。
+        #: 面板/检索会反复问"有哪些天"，缓存后就不必每次重扫。
         self._raw_days_cache: tuple[tuple, list[str]] | None = None
-        self._cat_days_cache: tuple[tuple, list[str]] | None = None
 
     # ── 目录与路径 ──────────────────────────────────────────────────
 
@@ -118,6 +123,12 @@ class ChronicleStore:
             self.screening_dir,
         ):
             directory.mkdir(parents=True, exist_ok=True)
+        # 第一次打开时把旧的逐天文件搬进 store.db；迁移失败只保留原文件，不影响启动
+        if not self._meta_migrated:
+            self._meta_migrated = True
+            self.meta_migration = self.meta.migrate_legacy(
+                self.chapters_dir, self.cat_diary_dir
+            )
 
     def raw_path(self, day: str) -> Path:
         return self.raw_dir / f"{day}{DAY_FILE_SUFFIX}"
@@ -464,6 +475,8 @@ class ChronicleStore:
             "mood_emoji": str(item.get("mood_emoji") or spec["emoji"]),
             "tags": self._tag_list(item.get("tags")),
             "visibility": normalize_visibility(item.get("visibility"), "public"),
+            "author": str(item.get("author") or "catgirl"),
+            "author_name": str(item.get("author_name") or ""),
             "text": str(item.get("text") or "").strip(),
             "created_at": created,
             "updated_at": str(item.get("updated_at") or created),
@@ -547,6 +560,9 @@ class ChronicleStore:
             parts.append("标签：" + " · ".join(tags))
         if entry.get("visibility") == "private":
             parts.append("🔒 " + CAT_DIARY_VISIBILITY_LABELS["private"])
+        if str(entry.get("author") or "catgirl") != "catgirl":
+            who = str(entry.get("author_name") or "叙白")
+            parts.append(f"✍ {who}代笔")
         return " ｜ ".join(parts)
 
     def _render_cat_markdown(
@@ -572,42 +588,22 @@ class ChronicleStore:
         return "\n\n".join(blocks) + "\n"
 
     def _load_cat_entries(self, day: str) -> list[dict]:
-        """读取某天的条目；没有 JSON 但有旧 Markdown 时自动迁移。"""
+        """读取某天的条目；库里没有但有旧 Markdown 时自动迁移入库。"""
 
         with self._lock:
-            payload = self.read_text(self.cat_entries_path(day))
-            if payload:
-                try:
-                    data = json.loads(payload)
-                except ValueError:
-                    data = None
-                if isinstance(data, Mapping) and isinstance(data.get("entries"), list):
-                    return [
-                        self._clean_cat_entry(item, day)
-                        for item in data["entries"]
-                        if isinstance(item, Mapping)
-                    ]
-            markdown = self.read_text(self.cat_diary_path(day))
-            entries = self._parse_cat_markdown(day, markdown)
+            entries = self.meta.entries_load(day)
             if entries:
-                self._save_cat_entries(day, entries)
-            return entries
+                return [self._clean_cat_entry(item, day) for item in entries]
+            markdown = self.read_text(self.cat_diary_path(day))
+            parsed = self._parse_cat_markdown(day, markdown)
+            if parsed:
+                self._save_cat_entries(day, parsed)
+            return parsed
 
     def _save_cat_entries(self, day: str, entries: Sequence[Mapping]) -> None:
-        """写回 JSON，并同步重新生成 Markdown 视图。"""
+        """整批写进 ``store.db``；Markdown 视图改为读时渲染，不再落盘。"""
 
-        payload = {
-            "day": day,
-            "version": CAT_ENTRY_VERSION,
-            "entries": list(entries),
-        }
-        self._atomic_write(
-            self.cat_entries_path(day),
-            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
-        )
-        self._atomic_write(
-            self.cat_diary_path(day), self._render_cat_markdown(day, entries)
-        )
+        self.meta.entries_save(day, list(entries))
 
     def cat_diary_entries(self, day: str, *, include_deleted: bool = False) -> list[dict]:
         """某天猫娘日记的全部条目（默认不含已删除）。"""
@@ -650,14 +646,13 @@ class ChronicleStore:
     def read_cat_diary(self, day: str) -> str | None:
         """读取猫娘自己写的那篇日记（没有则 ``None``）。
 
-        返回的是含全部条目（含私密）的 Markdown 视图；数据本身在条目 JSON 里。
+        返回的是含全部条目（含私密）的 Markdown 视图，正文由条目即时渲染。
         """
 
         entries = self._load_cat_entries(day)
-        text = self.read_text(self.cat_diary_path(day))
-        if entries and text is None:
-            return self._render_cat_markdown(day, entries)
-        return text
+        if not entries:
+            return None
+        return self._render_cat_markdown(day, entries)
 
     def append_cat_diary(
         self,
@@ -668,6 +663,8 @@ class ChronicleStore:
         tags: Any = None,
         visibility: str = "",
         meta: str = "",
+        author: str = "catgirl",
+        author_name: str = "",
         now: float | None = None,
     ) -> dict:
         """追加一段猫娘日记（新增一条条目，不覆盖已有条目）。
@@ -689,7 +686,7 @@ class ChronicleStore:
         created = self._iso_moment(now)
         with self._lock:
             entries = self._load_cat_entries(day)
-            existing = self.read_text(self.cat_diary_path(day)) or ""
+            existing = self._render_cat_markdown(day, entries)
             entry = self._clean_cat_entry(
                 {
                     "id": uuid.uuid4().hex[:12],
@@ -697,6 +694,8 @@ class ChronicleStore:
                     "mood": mood_key,
                     "tags": tags_list,
                     "visibility": vis,
+                    "author": str(author or "catgirl"),
+                    "author_name": str(author_name or ""),
                     "text": body,
                     "created_at": created,
                     "updated_at": created,
@@ -709,7 +708,6 @@ class ChronicleStore:
             "added": True,
             "existing_chars": len(existing),
             "chars": len(body),
-            "path": str(self.cat_diary_path(day)),
             "entry_id": entry["id"],
             "count": len([item for item in entries if not item.get("deleted")]),
             "entry": dict(entry),
@@ -741,7 +739,7 @@ class ChronicleStore:
         created = self._iso_moment(now)
         with self._lock:
             entries = self._load_cat_entries(day)
-            existing = self.read_text(self.cat_diary_path(day)) or ""
+            existing = self._render_cat_markdown(day, entries)
             removed = 0
             for item in entries:
                 if not item.get("deleted"):
@@ -770,7 +768,6 @@ class ChronicleStore:
             "removed": removed,
             "existing_chars": len(existing),
             "chars": len(body),
-            "path": str(self.cat_diary_path(day)),
             "entry_id": entry["id"],
             "count": 1,
             "entry": dict(entry),
@@ -1056,30 +1053,14 @@ class ChronicleStore:
     def list_cat_diary_days(self) -> list[str]:
         """已有猫娘日记的日期（升序，只算还有未删除条目的日子）。"""
 
-        signature = (
-            self._dir_signature(self.cat_diary_dir, f"*{MARKDOWN_SUFFIX}"),
-            self._dir_signature(
-                self.cat_diary_dir / CAT_ENTRY_DIR_NAME, f"*{CAT_ENTRY_SUFFIX}"
-            ),
-        )
-        cached = self._cat_days_cache
-        if cached is not None and cached[0] == signature:
-            return list(cached[1])
-
-        days: set[str] = set()
-        for path in self.cat_diary_dir.glob(f"*{MARKDOWN_SUFFIX}"):
-            if len(path.stem) == 10:
-                days.add(path.stem)
-        entries_dir = self.cat_diary_dir / CAT_ENTRY_DIR_NAME
-        if entries_dir.is_dir():
-            for path in entries_dir.glob(f"*{CAT_ENTRY_SUFFIX}"):
-                if len(path.stem) == 10:
-                    days.add(path.stem)
-        result = sorted(day for day in days if self.cat_diary_entries(day))
-        # 注意：首次读取旧 Markdown 会触发迁移写盘，签名会因此变化；
-        # 下次调用检测到不一致会重算一次，此后命中缓存。
-        self._cat_days_cache = (signature, result)
-        return list(result)
+        days = set(self.meta.cat_days())
+        # 兼容只有旧 Markdown、还没有条目文件的日期（首次读取时会入库）
+        if self.cat_diary_dir.is_dir():
+            for path in self.cat_diary_dir.glob(f"*{MARKDOWN_SUFFIX}"):
+                day = path.stem
+                if len(day) == 10 and day not in days and self.cat_diary_entries(day):
+                    days.add(day)
+        return sorted(days)
 
     def write_indexes(self, *, mood_by_day: Mapping[str, str] | None = None) -> None:
         """重建 chapters/README.md 与 diary/README.md。"""

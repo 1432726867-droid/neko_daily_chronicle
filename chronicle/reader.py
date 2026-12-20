@@ -156,9 +156,9 @@ def _meta_penalty(text: str) -> int:
 
 
 def _similarity(left: str, right: str) -> float:
-    from difflib import SequenceMatcher
+    import difflib
 
-    return SequenceMatcher(None, _normalized(left), _normalized(right)).ratio()
+    return difflib.SequenceMatcher(None, _normalized(left), _normalized(right)).ratio()
 
 
 def _drop_near_duplicates(day_hits: Sequence[dict]) -> list[dict]:

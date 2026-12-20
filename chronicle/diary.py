@@ -153,11 +153,11 @@ STOPWORDS_ZH = {
     "可以", "一下", "一点", "没有", "就是", "然后", "但是", "因为", "所以", "如果", "已经",
     "还是", "知道", "自己", "现在", "时候", "一起", "觉得", "感觉", "应该", "可能", "其实",
     "有点", "这样", "那么", "真的", "不是", "不会", "不能", "还有", "而且", "或者", "不过",
-    "只是", "就是", "要是", "为了", "关于", "对于", "通过", "由于", "虽然", "可是", "只是",
+    "只是", "要是", "为了", "关于", "对于", "通过", "由于", "虽然", "可是",
     "一定", "非常", "特别", "比较", "好像", "似乎", "终于", "居然", "竟然", "反正", "大概",
-    "今天的", "明天", "昨天", "今天", "现在", "刚刚", "马上", "一直", "总是", "经常", "偶尔",
+    "今天的", "明天", "昨天", "今天", "刚刚", "马上", "一直", "总是", "经常", "偶尔",
     "可以的", "什么的", "的话", "来说", "方面", "问题", "事情", "东西", "时间", "地方",
-    "什么", "多少", "怎样", "如何", "哪里", "哪个", "这种", "那种", "一次", "两次",
+    "多少", "怎样", "如何", "哪里", "哪个", "这种", "那种", "一次", "两次",
 }
 
 #: 单字虚词：一个候选词如果全部由这些字组成，就直接丢掉。
@@ -733,6 +733,133 @@ def build_llm_prompt(
     lines.append("")
     lines.append("【对话记录】")  # 原始对话作为补充细节
     lines.append(transcript)
+    return "\n".join(lines)
+
+
+def diary_system_prompt(config: Any) -> str:
+    """跨天不变的写作规范：放进 ``system``，DeepSeek 每次都命中前缀缓存。
+
+    这里只放**与具体日期无关**的要求（人设、题材边界、别提时间戳），
+    这样不同日期、同一天的多次调用都共享同一段缓存前缀。
+    """
+
+    master = getattr(config, "master_name", "主人") or "主人"
+    catgirl = getattr(config, "catgirl_name", "猫娘") or "猫娘"
+    style = str(getattr(config, "diary_style", "first_person"))
+    word_limit = int(getattr(config, "diary_word_limit", 400) or 400)
+    style_text = STYLE_INSTRUCTIONS.get(style, STYLE_INSTRUCTIONS["first_person"]).format(
+        master=master, catgirl=catgirl
+    )
+    return "\n".join(
+        [
+            f"你是「{catgirl}」，要在每天结束时写日记。{style_text}",
+            "硬规则：只写素材里真实出现过的事，不编造、不补充未发生的情节；"
+            "不罗列时间戳，不逐句复述对话；写当时的感受和印象深刻的片段；"
+            f"整体正文控制在 {word_limit} 字以内。",
+            "素材是当天的对话原话和备忘录，可能很长；请以原话为准，备忘录只作线索。",
+        ]
+    )
+
+
+def build_material_block(
+    day: str, turns: Sequence[Turn], stats: DayStats, config: Any, *, memo: str = ""
+) -> str:
+    """当天素材块：同一天内的所有模型调用都用这一份，保证前缀逐字节相同。"""
+
+    diary_source = str(getattr(config, "diary_source", "memor"))
+    use_memo = bool(memo) and diary_source in ("memor", "auto")
+    keyword_text = "、".join(term for term, _ in stats.keywords[:6]) or "无"
+
+    lines = [f"【日期】{day}", f"【统计】共 {stats.total} 句；{_span_text(stats)}；"
+             f"本地心情推测 {stats.mood_emoji}{stats.mood_label}；本地关键词 {keyword_text}"]
+    if use_memo:
+        lines += ["", "【此前备忘录】", memo.strip()]
+    lines += ["", "【当天对话原话】", build_transcript(turns, config)]
+    lines.append("")
+    return "\n".join(lines)
+
+
+def build_outline_task(*, segments: int = 3) -> str:
+    """第一刀：只要时间线骨架，输出短，几乎不花 completion token。
+
+    要求每行写明**时间范围**且 N 段首尾相接、互不重叠——分段写时模型只能靠这份
+    时间线划分「哪段写什么」，时间线一重叠，后一段就会把前一段的事再讲一遍。
+    """
+
+    return (
+        f"先不要写日记。请把素材里这一天按时间顺序切成 {segments} 段，"
+        "每段只说清「什么时候到什么时候、和谁、发生了什么、结果如何」，"
+        "每行不超过 40 字，以「1. 」「2. 」开头，严格只输出这 "
+        f"{segments} 行（不要标题、不要解释、不要多写）。"
+        "每行开头必须带时间范围（如「13:20-18:40」），各段时间范围首尾相接、"
+        "不重叠，合起来覆盖一整天。不要抒情，不要写心情。"
+    )
+
+
+_NUMBERED_LINE_RE = re.compile(r"^\s*(?:第\s*)?(?:\d+|[一二三四五六七八九十])\s*[\.、．)）:：]\s*(.+)$")
+
+
+def parse_outline(raw: str, segments: int) -> list[str]:
+    """把骨架回复解析成恰好 ``segments`` 行时间线；解析不出足够行数返回 ``[]``。
+
+    优先取带编号的行（模型偶尔会在前面加「以下是时间线：」或在结尾多写一句），
+    编号行不够时才退回全部非空行；仍不够就让调用方退回整篇生成，绝不留空提示
+    给模型自由发挥（空提示会让该段把当天最抓人的场景再写一遍）。
+    """
+
+    count = max(1, int(segments or 1))
+    lines = [line.strip() for line in str(raw or "").splitlines() if line.strip()]
+    numbered = [line for line in lines if _NUMBERED_LINE_RE.match(line)]
+    chosen = numbered if len(numbered) >= count else lines
+    # 去掉明显不是时间线的引导语/总结语
+    cleaned: list[str] = []
+    for line in chosen:
+        body = line.rstrip("：:。 ")
+        if body.endswith(("如下", "时间线", "骨架", "时间线骨架", "分段如下")):
+            continue
+        match = _NUMBERED_LINE_RE.match(line)
+        text = (match.group(1) if match else line).strip()
+        if len(text) < 2:
+            continue
+        cleaned.append(line)
+    if len(cleaned) < count:
+        return []
+    return cleaned[:count]
+
+
+def build_segment_task(
+    index: int,
+    total: int,
+    outline_line: str,
+    *,
+    chars: int = 220,
+    outline_lines: Sequence[str] = (),
+    previous_text: str = "",
+) -> str:
+    """后续几刀：只要求写第 k 段，输出短，容易在一次超时内生成完。
+
+    - ``outline_lines``：全部 N 行时间线，给模型看清边界，只写自己这段；
+    - ``previous_text``：前面已经写好的段落，明确告诉它这些情节**不要再写**；
+    - 两者都只拼在任务尾巴里（素材前缀在它们之前、逐字节不变），不吃前缀缓存。
+    """
+
+    hint = (outline_line or "").strip()
+    timeline = [line.strip() for line in outline_lines if str(line or "").strip()]
+    lines = [
+        f"只写日记的第 {index}/{total} 段，不要写开头寒暄、不要写心情或关键词行、不要写结尾总结。",
+        f"约 {chars} 字，用素材里的细节（动作、物件、原话片段）。",
+        "只写你这一段所对应时间范围内的事：前文已经写过的情节不要复述、不要换个说法重写，"
+        "后面时间段的事也不要提前写。",
+    ]
+    if timeline:
+        lines.append("当天时间线（只作分界参考，你只负责第 %d 段）：" % index)
+        lines.extend(timeline)
+    if hint:
+        lines.append(f"你这一段对应的时间线：{hint}")
+    prev = str(previous_text or "").strip()
+    if prev:
+        lines.append("已写好的前文（不要重复里面的情节）：")
+        lines.append(prev)
     return "\n".join(lines)
 
 

@@ -81,6 +81,7 @@ class CatDiaryRouter(PluginRouter):
             "required": ["text"],
         },
         llm_result_fields=["day", "mode", "added", "chars", "mood", "visibility"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_cat_write_diary(
         self,
@@ -132,6 +133,7 @@ class CatDiaryRouter(PluginRouter):
             },
         },
         llm_result_fields=["day", "exists", "chars"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_cat_read_diary(self, date: str = "", **_):
         if self.main_plugin.store is None:
@@ -147,7 +149,6 @@ class CatDiaryRouter(PluginRouter):
                 "count": len(entries),
                 "entries": entries,
                 "markdown": text or "",
-                "path": str(self.main_plugin.store.cat_diary_path(day)),
             }
         )
 
@@ -160,6 +161,7 @@ class CatDiaryRouter(PluginRouter):
         ),
         input_schema={"type": "object", "properties": {}},
         llm_result_fields=["days"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_cat_list_days(self, **_):
         if self.main_plugin.store is None:
@@ -185,6 +187,7 @@ class CatDiaryRouter(PluginRouter):
             },
         },
         llm_result_fields=["count"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_list_cat_diaries(self, limit: int = 200, **_):
         if self.main_plugin.store is None:
@@ -221,6 +224,7 @@ class CatDiaryRouter(PluginRouter):
             "required": ["keyword"],
         },
         llm_result_fields=["keyword", "count", "results"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_cat_search_diary(self, keyword: str = "", limit: int = 50, **_):
         if self.main_plugin.store is None:
@@ -262,6 +266,7 @@ class CatDiaryRouter(PluginRouter):
             },
         },
         llm_result_fields=["entries", "diary_days", "moods"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_cat_diary_stats(self, days: int = 30, **_):
         if self.main_plugin.store is None:
@@ -290,6 +295,7 @@ class CatDiaryRouter(PluginRouter):
             },
         },
         llm_result_fields=["date", "count", "items"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_cat_diary_throwback(self, date: str = "", years: int = 0, **_):
         if self.main_plugin.store is None:
@@ -344,6 +350,7 @@ class CatDiaryRouter(PluginRouter):
             "required": ["entry_id"],
         },
         llm_result_fields=["updated", "day"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_cat_update_diary_entry(
         self,
@@ -398,6 +405,7 @@ class CatDiaryRouter(PluginRouter):
             "required": ["entry_id"],
         },
         llm_result_fields=["deleted", "day"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_cat_delete_diary_entry(
         self, date: str = "", entry_id: str = "", permanent: bool = False, **_
