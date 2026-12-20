@@ -269,6 +269,7 @@ python tools/package_plugin.py    # 同步源码 → 调宿主打包 → 校验�
 
 | 日期 | 版本 | 改动摘要 | 涉及文件 |
 | --- | --- | --- | --- |
+| 2026-11-08 | 0.3.0 | **完善发布合规**：`plugin.toml` 新增顶层 `[permissions.require]` / `[permissions.ask]`，声明 `system.fs:read`、`system.fs:write`、`system.env:read`、`plugin_sdk.main_agent.messages:push`、`system.process:spawn`、`system.network:connect` 并逐条写 reason，消除官方检查的 permissions warning；`KNOWLEDGE.md` 新增 §12 发布指南（版本号一致性、CI 专用 Ruff 参数、字面量 `seconds`、`id-token`/`attestations` 权限、缓存目录导致打包哈希校验失败、标签重指与本地复现方法） | `plugin.toml`、`KNOWLEDGE.md`、`DEVELOPER.md` |
 | 2026-11-08 | 0.3.0 | **修复发布检查**：`backfill_tick` 的 `@timer_interval(seconds=BACKFILL_TICK_SECONDS)` 用常量传值，`neko-plugin check --release` 要求字面量 `seconds > 0`，CI 因此报 `must declare seconds > 0`；改为字面量 `300` 并删除常量 | `__init__.py` |
 | 2026-11-08 | 0.3.0 | **修复 CI**：`release.yml` / `verify.yml` 调用官方市场 reusable workflow 时缺少 `id-token: write` 与 `attestations: write`，GitHub 在启动阶段直接 `startup_failure`（0 个 job），验签/发布任务无法执行；按官方 `templates/generator.py` 当前模板补齐权限 | `.github/workflows/release.yml`、`.github/workflows/verify.yml` |
 | 2026-11-08 | 0.3.0 | **发布 stable**：版本号 `0.2.0` → `0.3.0`，把 0.2.0 以来累积的改动（拾光对话目录、语义检索、记忆卡与时间胶囊、放映厅、叙白分层与低功耗轮询、Tk 窗口宿主等）正式收口为稳定版；本次只改版本号与文档，运行逻辑无改动 | `plugin.toml`、`pyproject.toml`、`DEVELOPER.md`、`README.md` |

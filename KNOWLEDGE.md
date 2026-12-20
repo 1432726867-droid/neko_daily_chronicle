@@ -192,7 +192,7 @@
 ```powershell
 python tools/check_plugin.py                              # 清单/入口/资源/全部文件可编译
 python tools/check_i18n.py                                # 入口名/字段名中英文是否对齐（必须全绿）
-python -m unittest discover -s tests -t .                 # 290 条：单元 + 入口冒烟（约 6 分钟）
+python -m unittest discover -s tests -t .                 # 291 条：单元 + 入口冒烟（约 6 分钟）
 python -m py_compile __init__.py                          # 单文件语法
 python -m ruff check . --select F,B                       # 只看真问题；vendor/ 的告警是同步副本，别手改
 python tools/symbols.py <关键词>                           # 新对话里重新定位用
@@ -207,3 +207,87 @@ python tools/symbols.py <关键词>                           # 新对话里重�
 - 可以随时删除：`__pycache__/`、`.pytest_cache/`、`.tmp-tests/`、`.screenshots/`、`dist/`、`.codegraph/`（都可重建）。
 - 不要删除：`vendor/`（拾光窗口的 Tk 兜底）、`examples/`（README 引用）、`raw/` `store.db` `capsules/` `screenings/` 等用户数据。
 - 文档分工固定，别再加新文件：`README.md`（怎么用 + 实测结论）、`docs/quickstart.md`（用户入门）、`DEVELOPER.md`（架构与 CHANGELOG，只往里追加变更记录）、`KNOWLEDGE.md`（这份，给 AI 定位）。给 AI 的入口页只有这一份。
+
+## 12. 发布指南（GitHub Release / 插件市场）
+
+> 2026-11-08 发布 v0.3.0 时逐条踩过，按这个顺序做能一次过。
+
+### 12.1 改版本号（4 处必须一致）
+
+| 文件 | 位置 |
+| --- | --- |
+| `plugin.toml` | `[plugin].version` |
+| `pyproject.toml` | `[project].version` |
+| `DEVELOPER.md` | 开头「版本：」+ 变更记录追加一行 |
+| `README.md` | 「验证状态」里的当前版本与测试数量 |
+
+`plugin.version` 必须与 Git 标签**逐字一致**：标签 `v0.3.0` ↔ `version = "0.3.0"`，否则 CI 直接拒绝。
+
+### 12.2 推送前在本地跑完这三条
+
+```bash
+python tools/check_plugin.py
+python tools/check_i18n.py
+python -m unittest discover -s tests -t .
+```
+
+再用 CI **完全相同的参数**跑 Ruff（仓库里的 `ruff.toml` 在 CI 不生效，CI 用 `--isolated` 只开 E4/E7/E9/F/I）：
+
+```bash
+python -m ruff check --ignore-noqa --isolated --no-respect-gitignore \
+  --target-version py311 --line-length 120 --select E4,E7,E9,F,I --exclude vendor .
+```
+
+### 12.3 本地打包前必须移走缓存目录
+
+`.codegraph/`、`window_host.log` 这类本地缓存会被宿主 `build` 打进包，`verify` 报
+`unsafe compression ratio`（HTTP 400）。它们已在 `.gitignore`，CI 从干净 checkout 构建不受影响；
+本地复现时先移出去再打包，打完放回。
+
+### 12.4 发布流程
+
+```bash
+git add -A && git commit -m "release: v0.3.0 stable"
+git push origin main
+git tag -a v0.3.0 -m "对话编年史 v0.3.0 stable"
+git push origin v0.3.0          # 触发 .github/workflows/release.yml
+```
+
+`.github/workflows/release.yml` 监听 `v*` 标签，调用官方可复用工作流，产出：
+`<id>.neko-plugin`、`market-evidence.json`、`<id>.market-release-check.txt`。
+`draft=false`、`prerelease=false` 即 stable。
+
+### 12.5 四个必踩的坑
+
+1. **调用方缺少 `id-token: write` / `attestations: write`** → 工作流 `startup_failure`（0 个 job）。
+   官方模板已经要求这两项，旧脚手架生成的文件需要手动补。
+2. **Ruff 用 CI 参数检查**：`--isolated` 会忽略仓库 `ruff.toml`，本地按仓库配置跑绿了不算数。
+3. **`@timer_interval(seconds=...)` 必须是字面量且 > 0**：写常量（如 `seconds=BACKFILL_TICK_SECONDS`）
+   发布检查会报 `must declare seconds > 0`，改成 `seconds=300` 并把常量删掉。
+4. **标签已经推上去后才发现失败**：修完要 `git tag -f -a v0.3.0 ...` + `git push -f origin v0.3.0`，
+   否则 Release 仍跑旧提交；失败标签不会产生 Release，可以安全重指。
+
+### 12.6 本地复现 CI（可选，最省排查时间）
+
+稀疏克隆官方源码，把插件挂到 `plugin/plugins/`，再用官方 CLI 跑与 CI 相同的检查：
+
+```bash
+git clone --filter=blob:none --depth 1 --sparse https://github.com/Project-N-E-K-O/N.E.K.O.git neko-src
+cd neko-src && git sparse-checkout set plugin config utils
+python -m plugin.neko_plugin_cli.cli check -r neko_daily_chronicle --skip-tests   # 等价 verify
+python -m plugin.neko_plugin_cli.cli check -r neko_daily_chronicle                # 等价 plugin-tests
+```
+
+成功标志：`[OK] ... check --release passed`、`tests=passed`、`payload_hash_verified=True`。
+注意宿主 root `conftest.py` 依赖 `tests/clock_guard.py` 等辅助文件，稀疏检出要补齐，否则报 conftest ImportError。
+
+### 12.7 权限声明
+
+`plugin.toml` 顶层 `[permissions.require]` / `[permissions.ask]` 必须覆盖代码扫描到的权限，每条带 `reason`：
+
+- `require`：核心功能必需，不要写 `background`；
+- `ask`：可选功能，可加 `background = true` + `background_reason`；
+- 目前扫描到的是 `system.fs:read`、`system.fs:write`、`system.env:read`、
+  `plugin_sdk.main_agent.messages:push`、`system.process:spawn`、`system.network:connect`。
+
+缺 `[permissions]` 现在是 warning，官方已提示后续版本会升级为 error，新增功能时记得同步。
