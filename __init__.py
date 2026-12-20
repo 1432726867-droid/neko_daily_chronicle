@@ -416,7 +416,6 @@ FINALIZE_MAX_ATTEMPTS = 3
 BACKFILL_INTERVAL_SECONDS = 1800
 BACKFILL_MAX_PER_DAY = 10
 BACKFILL_MAX_TRIES = 3
-BACKFILL_TICK_SECONDS = 300
 
 #: 解析后的轮次按天缓存的条数上限（超过就丢最久未用的那天，避免长年运行内存增长）。
 TURNS_CACHE_DAYS = 8
@@ -6247,7 +6246,7 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
             "tasks": pack.get("tasks"),
         }
 
-    @timer_interval(id="backfill_tick", seconds=BACKFILL_TICK_SECONDS, auto_start=True)
+    @timer_interval(id="backfill_tick", seconds=300, auto_start=True)
     async def backfill_tick(self, **_):
         """历史积压队列的心跳：每 5 分钟看一眼，到 30 分钟才真正做一天。"""
 

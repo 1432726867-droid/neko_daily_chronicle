@@ -269,6 +269,7 @@ python tools/package_plugin.py    # 同步源码 → 调宿主打包 → 校验�
 
 | 日期 | 版本 | 改动摘要 | 涉及文件 |
 | --- | --- | --- | --- |
+| 2026-11-08 | 0.3.0 | **修复发布检查**：`backfill_tick` 的 `@timer_interval(seconds=BACKFILL_TICK_SECONDS)` 用常量传值，`neko-plugin check --release` 要求字面量 `seconds > 0`，CI 因此报 `must declare seconds > 0`；改为字面量 `300` 并删除常量 | `__init__.py` |
 | 2026-11-08 | 0.3.0 | **修复 CI**：`release.yml` / `verify.yml` 调用官方市场 reusable workflow 时缺少 `id-token: write` 与 `attestations: write`，GitHub 在启动阶段直接 `startup_failure`（0 个 job），验签/发布任务无法执行；按官方 `templates/generator.py` 当前模板补齐权限 | `.github/workflows/release.yml`、`.github/workflows/verify.yml` |
 | 2026-11-08 | 0.3.0 | **发布 stable**：版本号 `0.2.0` → `0.3.0`，把 0.2.0 以来累积的改动（拾光对话目录、语义检索、记忆卡与时间胶囊、放映厅、叙白分层与低功耗轮询、Tk 窗口宿主等）正式收口为稳定版；本次只改版本号与文档，运行逻辑无改动 | `plugin.toml`、`pyproject.toml`、`DEVELOPER.md`、`README.md` |
 | 2026-12-19 | 0.2.0 | **文案/清理**：①插件描述改为「赋予猫娘一只记录精灵……」；②`docs/quickstart.md` 按现有功能重写（浏览页 9 个页签、叙白三档与 L0 口令、照片/记忆卡、放映厅、拾光、时间胶囊、语义检索、后台任务与落盘目录）；③清掉 `voice.shy_line` 的重复定义、`memo_task` 的空参数、`build_material_block` / 爱妻日记里未使用的变量、未用导入；④`parse_love_diary_request` 改用正则剥「的/看看/念念/给我」尾巴（`strip` 多字符集合语义不清）；⑤`role` 推断的 `zip` 加 `strict=True`；⑥KNOWLEDGE/AGENTS 的规模数字与入口表同步（补 `catalog_open`、删已移除的 `get_turn`） | `plugin.toml`、`docs/quickstart.md`、`KNOWLEDGE.md`、`AGENTS.md`、`DEVELOPER.md`、`__init__.py`、`chronicle/voice.py`、`chronicle/tasks.py`、`chronicle/diary.py`、`chronicle/harvest.py`、`tests/test_memo_sections.py` |
