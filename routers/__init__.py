@@ -8,8 +8,8 @@ from __future__ import annotations
 
 from .audit import AuditRouter
 from .capsule import CapsuleRouter
-from .catalog import CatalogRouter
 from .cat_diary import CatDiaryRouter
+from .catalog import CatalogRouter
 from .chronicle import ChronicleRouter
 from .config import ConfigRouter
 from .images import ImagesRouter

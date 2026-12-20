@@ -14,8 +14,8 @@ from plugin.sdk.plugin import Err, Ok, SdkError, plugin_entry, tr
 from plugin.sdk.shared.core.router import PluginRouter
 
 from ..chronicle import llm as llm_mod
-from ..chronicle import memories as mem_mod
 from ..chronicle import memo as memo_mod
+from ..chronicle import memories as mem_mod
 
 CARD_ATTEMPTS = 5  # 单日最多尝试 5 次；超时后重试，仍失败就跳过这一天
 CARD_TIMEOUT = 60.0  # 后台线程不受入口超时约束；实测该端点常在 30~40s 返回

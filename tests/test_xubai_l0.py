@@ -12,6 +12,7 @@ import time
 import unittest
 from unittest import mock
 
+from chronicle.models import Turn, visible_turns
 from tests.test_entry_smoke import (
     PLUGIN_MODULE,
     _FakeBus,
@@ -19,7 +20,6 @@ from tests.test_entry_smoke import (
     make_temp_dir,
     today,
 )
-from chronicle.models import Turn, visible_turns
 
 DAY = "2026-10-10"
 

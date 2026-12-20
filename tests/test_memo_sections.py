@@ -8,15 +8,16 @@ import time
 import unittest
 from unittest import mock
 
-from tests.test_entry_smoke import PLUGIN_MODULE
 from chronicle import memo as memo_mod
 from chronicle.models import Turn
+from tests.test_entry_smoke import PLUGIN_MODULE
 
 
 class MemoSectionTests(unittest.TestCase):
     def setUp(self) -> None:
-        import tempfile
         import pathlib
+        import tempfile
+
         from chronicle.config import ChronicleConfig
         from chronicle.store import ChronicleStore
 
@@ -105,8 +106,9 @@ class MemoFlowAndDiaryBodyTests(unittest.TestCase):
     def setUp(self):
         import os
         import shutil
+
+        from tests.test_entry_smoke import PLUGIN_MODULE as PM
         from tests.test_entry_smoke import (
-            PLUGIN_MODULE as PM,
             _FakeCtx,
             make_temp_dir,
         )

@@ -19,10 +19,10 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import contextvars
+import functools
 import importlib
 import inspect
-import functools
-import contextvars
 import io
 import json
 import os
@@ -5753,9 +5753,8 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
     def _material_for(self, day: str, turns, stats, memo_text: str = "") -> str:
         """取当天素材包：首次生成并落盘，之后只读，保证同一天逐字节不变。"""
 
-        builder = lambda: material_mod.build(  # noqa: E731 - 只是延迟求值
-            day, turns, stats, self.cfg, memo=memo_text
-        )
+        def builder():
+            return material_mod.build(day, turns, stats, self.cfg, memo=memo_text)
         text, sha, created = material_mod.load_or_build(Path(self.data_root), day, builder)
         if created:
             self.logger.info(

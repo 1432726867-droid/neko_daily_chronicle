@@ -13,7 +13,8 @@ import zipfile
 from unittest import mock
 
 from chronicle import config as config_mod
-from chronicle import llm, memo as memo_mod, models
+from chronicle import llm, models
+from chronicle import memo as memo_mod
 from chronicle import store as store_mod
 from chronicle.models import ROLE_ASSISTANT, ROLE_USER, Turn
 

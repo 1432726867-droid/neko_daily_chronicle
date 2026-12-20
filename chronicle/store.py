@@ -31,7 +31,6 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
 from .chapter import build_index
-from .meta_db import MetaDB
 from .diary import (
     CAT_DIARY_VISIBILITY_LABELS,
     MOODS,
@@ -39,6 +38,7 @@ from .diary import (
     normalize_mood,
     normalize_visibility,
 )
+from .meta_db import MetaDB
 from .models import (
     CROSS_SOURCE_WINDOW_SECONDS,
     Turn,

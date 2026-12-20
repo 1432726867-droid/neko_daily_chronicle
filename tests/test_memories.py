@@ -9,7 +9,6 @@ from pathlib import Path
 
 from chronicle import memories
 
-
 MEMO = (
     "- 08:12 哥哥起床，问我要不要一起出门\n"
     "- 09:40 在城郊油菜花田拍照，哥哥说裤子上沾了花粉\n"
