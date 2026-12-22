@@ -143,18 +143,6 @@ class ChronicleConfig:
         default_factory=lambda: ["我说过", "我提过", "是不是说过", "之前说过"]
     )
 
-    # 语义检索（basic-memory 旁挂）：默认关闭；关闭时浏览页连入口都不显示。
-    # 只在浏览页点「同步索引」/发起检索时才起一次子进程，平时零开销。
-    semantic_enabled: bool = False
-    semantic_cli: str = ""
-    semantic_vault: str = ""
-    semantic_project: str = ""
-    semantic_mode: str = "hybrid"
-    semantic_timeout: float = 45.0
-    semantic_sync_timeout: float = 900.0
-    semantic_page_size: int = 20
-    semantic_snippet_limit: int = 160
-
     cat_diary_enabled: bool = True
     cat_diary_dir: str = "neko_diary"
     cat_diary_word_limit: int = 500
@@ -168,7 +156,8 @@ class ChronicleConfig:
     cat_diary_nudge_enabled: bool = False
 
     # 放映厅：低频功能，只在打开放映页时读写；关闭时不启动任何后台任务。
-    screening_enabled: bool = True
+    #: 放映厅总开关：默认关闭，重载后按保存的配置决定是否启用（关闭时不显示入口、不读写放映状态）
+    screening_enabled: bool = False
     screening_dir: str = "screenings"
     screening_page_size: int = 60
     screening_default_mode: str = "line"
@@ -251,13 +240,15 @@ class ChronicleConfig:
     spirit_auto_reply: bool = False
     #: 叙白 / 猫娘档位：1=叙白模式；2=混合（默认）；3=猫娘模式。描述详略跟着档位走。
     spirit_tier: int = 2
+    #: 「女儿」小实验总开关（默认关闭）：关闭后不监听启动/退出词、不读写 daughter/ 下的文件、不调模型。
+    daughter_enabled: bool = False
     # 日记字数上限（本地第一人称日记按此截断）
     diary_word_limit: int = 400
     #: 分段写日记的段数：1=整篇一次生成；2~4=先出骨架再逐段写（共享同一份素材前缀，
     #: DeepSeek 前缀缓存命中后每段只付缓存价，长日记不会因单次超时而失败）。
     diary_segments: int = 3
-    #: 分段写日记时每段的字数上限。
-    diary_segment_chars: int = 220
+    #: 分段写日记时每段的字数上限（实际还会按 diary_word_limit ÷ 段数 收紧，保证全篇不超限）。
+    diary_segment_chars: int = 130
 
     # 隐私
     redact: list[str] = field(default_factory=list)
@@ -394,6 +385,7 @@ class ChronicleConfig:
         elif "spirit_mode" in section:
             legacy_mode = str(section.get("spirit_mode") or "").strip().lower()
             cfg.spirit_tier = LEGACY_SPIRIT_MODE_TIERS.get(legacy_mode, 2)
+        cfg.daughter_enabled = bool_field("daughter_enabled", cfg.daughter_enabled)
         cfg.memory_store_character = blankable_field("memory_store_character", cfg.memory_store_character)
         cfg.memo_enabled = bool_field("memo_enabled", cfg.memo_enabled)
         cfg.memo_fetch_seconds = int_field(
@@ -489,32 +481,35 @@ class ChronicleConfig:
             "search_snippet_limit", cfg.search_snippet_limit, minimum=20, maximum=2000
         )
         cfg.search_trigger_words = list_field("search_trigger_words", cfg.search_trigger_words)
-        cfg.semantic_enabled = bool_field("semantic_enabled", cfg.semantic_enabled)
-        cfg.semantic_cli = blankable_field("semantic_cli", cfg.semantic_cli)
-        cfg.semantic_vault = blankable_field("semantic_vault", cfg.semantic_vault)
-        cfg.semantic_project = blankable_field("semantic_project", cfg.semantic_project)
-        cfg.semantic_mode = enum_field(
-            "semantic_mode", cfg.semantic_mode, ("hybrid", "vector", "keyword")
+        cfg.cat_diary_enabled = bool_field("cat_diary_enabled", cfg.cat_diary_enabled)
+        cfg.capsule_notify_enabled = bool_field(
+            "capsule_notify_enabled", cfg.capsule_notify_enabled
         )
-        cfg.semantic_timeout = float_field(
-            "semantic_timeout", cfg.semantic_timeout, minimum=5.0, maximum=600.0
+        cfg.cat_diary_private_readable = bool_field(
+            "cat_diary_private_readable", cfg.cat_diary_private_readable
         )
-        cfg.semantic_sync_timeout = float_field(
-            "semantic_sync_timeout", cfg.semantic_sync_timeout, minimum=60.0, maximum=3600.0
+        cfg.cat_diary_nudge_enabled = bool_field(
+            "cat_diary_nudge_enabled", cfg.cat_diary_nudge_enabled
         )
-        cfg.semantic_page_size = int_field(
-            "semantic_page_size", cfg.semantic_page_size, minimum=1, maximum=200
+        cfg.screening_enabled = bool_field("screening_enabled", cfg.screening_enabled)
+        cfg.screening_auto_pause_on_catgirl = bool_field(
+            "screening_auto_pause_on_catgirl", cfg.screening_auto_pause_on_catgirl
         )
-        cfg.semantic_snippet_limit = int_field(
-            "semantic_snippet_limit", cfg.semantic_snippet_limit, minimum=40, maximum=2000
+        cfg.catalog_enabled = bool_field("catalog_enabled", cfg.catalog_enabled)
+        cfg.catalog_send_respond = bool_field(
+            "catalog_send_respond", cfg.catalog_send_respond
         )
+        cfg.catalog_always_on_top = bool_field(
+            "catalog_always_on_top", cfg.catalog_always_on_top
+        )
+        cfg.catalog_restore_last_search = bool_field(
+            "catalog_restore_last_search", cfg.catalog_restore_last_search
+        )
+
+        # 目录窗 / 采集 / 日记 / 放映厅（用户可配）
         cfg.cat_diary_dir = str_field("cat_diary_dir", cfg.cat_diary_dir)
         cfg.cat_diary_word_limit = int_field(
             "cat_diary_word_limit", cfg.cat_diary_word_limit, minimum=50, maximum=5000
-        )
-        cfg.diary_segments = int_field("diary_segments", cfg.diary_segments, minimum=1, maximum=4)
-        cfg.diary_segment_chars = int_field(
-            "diary_segment_chars", cfg.diary_segment_chars, minimum=80, maximum=800
         )
         cfg.screening_page_size = int_field(
             "screening_page_size", cfg.screening_page_size, minimum=10, maximum=200
@@ -562,8 +557,6 @@ class ChronicleConfig:
         cfg.copy_phrase_mid = str_field("copy_phrase_mid", cfg.copy_phrase_mid)
         cfg.copy_phrase_index_unit = str_field("copy_phrase_index_unit", cfg.copy_phrase_index_unit)
         cfg.copy_phrase_suffix = str_field("copy_phrase_suffix", cfg.copy_phrase_suffix)
-
-        # 布尔类
         cfg.include_system = bool_field("include_system", cfg.include_system)
         cfg.capture_all_sources = bool_field("capture_all_sources", cfg.capture_all_sources)
         cfg.read_host_memory_store = bool_field(
@@ -572,30 +565,6 @@ class ChronicleConfig:
         cfg.compile_on_startup = bool_field("compile_on_startup", cfg.compile_on_startup)
         cfg.finalize_enabled = bool_field("finalize_enabled", cfg.finalize_enabled)
         cfg.search_include_diary = bool_field("search_include_diary", cfg.search_include_diary)
-        cfg.cat_diary_enabled = bool_field("cat_diary_enabled", cfg.cat_diary_enabled)
-        cfg.capsule_notify_enabled = bool_field(
-            "capsule_notify_enabled", cfg.capsule_notify_enabled
-        )
-        cfg.cat_diary_private_readable = bool_field(
-            "cat_diary_private_readable", cfg.cat_diary_private_readable
-        )
-        cfg.cat_diary_nudge_enabled = bool_field(
-            "cat_diary_nudge_enabled", cfg.cat_diary_nudge_enabled
-        )
-        cfg.screening_enabled = bool_field("screening_enabled", cfg.screening_enabled)
-        cfg.screening_auto_pause_on_catgirl = bool_field(
-            "screening_auto_pause_on_catgirl", cfg.screening_auto_pause_on_catgirl
-        )
-        cfg.catalog_enabled = bool_field("catalog_enabled", cfg.catalog_enabled)
-        cfg.catalog_send_respond = bool_field(
-            "catalog_send_respond", cfg.catalog_send_respond
-        )
-        cfg.catalog_always_on_top = bool_field(
-            "catalog_always_on_top", cfg.catalog_always_on_top
-        )
-        cfg.catalog_restore_last_search = bool_field(
-            "catalog_restore_last_search", cfg.catalog_restore_last_search
-        )
 
         # 列表类
         cfg.redact = list_field("redact", cfg.redact)
@@ -649,6 +618,7 @@ class ChronicleConfig:
             "spirit_name": self.spirit_name,
             "spirit_auto_reply": self.spirit_auto_reply,
             "spirit_tier": self.spirit_tier,
+            "daughter_enabled": self.daughter_enabled,
             "diary_word_limit": self.diary_word_limit,
             "diary_segments": self.diary_segments,
             "diary_segment_chars": self.diary_segment_chars,
@@ -666,15 +636,6 @@ class ChronicleConfig:
             "search_snippet_limit": self.search_snippet_limit,
             "search_include_diary": self.search_include_diary,
             "search_trigger_words": list(self.search_trigger_words),
-            "semantic_enabled": self.semantic_enabled,
-            "semantic_cli": self.semantic_cli,
-            "semantic_vault": self.semantic_vault,
-            "semantic_project": self.semantic_project,
-            "semantic_mode": self.semantic_mode,
-            "semantic_timeout": self.semantic_timeout,
-            "semantic_sync_timeout": self.semantic_sync_timeout,
-            "semantic_page_size": self.semantic_page_size,
-            "semantic_snippet_limit": self.semantic_snippet_limit,
             "cat_diary_enabled": self.cat_diary_enabled,
             "cat_diary_dir": self.cat_diary_dir,
             "cat_diary_word_limit": self.cat_diary_word_limit,

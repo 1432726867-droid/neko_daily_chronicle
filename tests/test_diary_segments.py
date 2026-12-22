@@ -92,6 +92,39 @@ class DiarySegmentPromptTests(unittest.TestCase):
         self.assertEqual(cfg.diary_segments, 3)
         self.assertGreaterEqual(cfg.llm_timeout_seconds, 120.0)
 
+    def test_segment_budget_and_prompt_respect_total_limit(self) -> None:
+        cfg = _Cfg()
+        budget = tasks_mod.diary_segment_budget(cfg, 3)
+        self.assertLessEqual(budget * 3, 400)
+        self.assertGreaterEqual(budget, 40)
+        task = tasks_mod.diary_segment_task(cfg, 1, 3, "1. 上午买鱼", chars=budget)
+        self.assertIn("全篇日记正文合计不超过 400 字", task)
+        outline_task = tasks_mod.diary_outline_task(cfg, segments=3)
+        self.assertIn("400 字", outline_task)
+        full = tasks_mod.diary_full_task(cfg)
+        self.assertIn("不超过 400 字", full)
+
+    def test_compose_diary_clamps_body_to_word_limit(self) -> None:
+        cfg = _Cfg()
+        long_body = "今天我们一起买了好多小鱼干。" * 40
+        raw = f"心情：开心\n关键词：小鱼干\n---\n{long_body}"
+        markdown, info = diary_mod.compose_diary(
+            "2026-12-03", self.turns, cfg, llm_raw=raw, llm_model="stub"
+        )
+        self.assertEqual(info["engine"], "llm")
+        body = markdown.split("---", 1)[1].split("### 当天数据", 1)[0].strip()
+        self.assertLessEqual(len(body), 400)
+
+    def test_memo_echo_lines_are_filtered(self) -> None:
+        raw_turn = "哥哥！你终于忙完啦喵！本喵刚才变成猫咪乖乖等了你七分钟哦！"
+        cleaned = (
+            "- 13:19 黄豆粉：哥哥！你终于忙完啦喵！本喵刚才变成猫咪乖乖等了你七分钟哦！\n"
+            "- 13:30 哥哥和黄豆粉一起看了昨天的照片，发现红薯比脑袋还大。"
+        )
+        kept = tasks_mod.filter_memo_echo(cleaned, [raw_turn])
+        self.assertNotIn("黄豆粉：", kept)
+        self.assertIn("一起看了昨天的照片", kept)
+
 
 class DayMaterialTests(unittest.TestCase):
     """素材包是缓存命中的地基：必须可复现、落盘后不再变。"""

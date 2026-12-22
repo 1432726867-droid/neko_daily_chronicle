@@ -36,33 +36,106 @@ def title_task(day: str) -> str:
     )
 
 
-def memo_task(day: str) -> str:
-    return (
-        f"任务：整理 {day} 的备忘录。合并内容重复或语义相同的条目，只保留信息最完整的一条；"
-        "去掉口头禅、语气词和啰嗦表达；保留所有有效信息和事实，不要编造。"
-        "如果素材里有【前情提要】分区，不要整理它、也不要把它写成条目，只整理当天的记录。"
-        "每条单独一行、以「- 」开头，只输出这些行。"
+PREFACE_TARGET_CHARS = 100
+
+
+def preface_task(text: str, *, limit: int = PREFACE_TARGET_CHARS) -> str:
+    """把宿主那整段「先前对话备忘录」压成约 100 字的前情提要。"""
+
+    return "\n".join(
+        [
+            f"任务：把下面这段「先前对话的备忘录」压缩成约 {limit} 字的前情提要。",
+            "要求：",
+            "- 只交代之前发生过的主要事情（时间/人物/事件/结果），让读者知道来龙去脉即可；",
+            "- 不要抒情、不评价、不编造，不要逐句照抄原文；",
+            f"- 控制在一百字左右，最多不要超过 {limit + 40} 字（含标点）；",
+            "- 只输出这一句话，不要标题、不要分点、不要解释。",
+            f"\n原文：\n{str(text or '').strip()}",
+        ]
     )
+
+
+def memo_task(day: str, memo_text: str = "") -> str:
+    """整理当天备忘录：把「当天记录」去重、改写成第三人称记事句（不照抄对话原话）。"""
+
+    lines = [
+        f"任务：整理 {day} 的备忘录。",
+        "要求：",
+        "- 合并内容重复或语义相同的条目，只保留信息最完整的一条；去掉口头禅、语气词和啰嗦表达；",
+        "- 一律改写成第三人称的概括记事句（谁、做了什么/决定了什么、结果如何），"
+        "不要照抄对话原句，不要整句引用，不要保留「时间 说话人：原话」这种对话复述形式；",
+        "- 保留所有有效信息、称呼和专名，不要编造；",
+        "- 不要整理、也不要输出【前情提要】分区，只整理当天的记录；",
+        "- 每条单独一行、以「- 」开头，只输出这些行。",
+    ]
+    current = str(memo_text or "").strip()
+    if current:
+        # 只把「当天记录」放进尾巴（前情提要原样保留在库里，不交给模型）
+        from . import memo as memo_mod
+
+        _preface, records = memo_mod.split_sections(current)
+        target = records if _preface and records else current
+        lines.append(f"\n当前备忘录（只整理这一部分）：\n{target[-4000:]}")
+    return "\n".join(lines)
 
 
 def memo_dialogue_task(
     day: str, dialogue: str, *, existing: str = "", max_items: int = 6
 ) -> str:
-    """把当天新增的对话原话整理成「当天记录」条目（有模型时用，替代直接抄宿主快照）。"""
+    """把当天新增的对话原话概括成「当天记录」条目（有模型时用，替代直接抄宿主快照）。"""
 
     lines = [
-        f"任务：把 {day} 新增的对话原话整理成当天的备忘录记录。",
+        f"任务：把 {day} 新增的这几段对话，概括成当天的备忘录记录。",
         "要求：",
-        "- 每条单独一行，以「- 」开头：写清时间（如 14:30）、谁、做了什么或说了什么关键的话、结果如何；",
+        "- 一律用第三人称、概括成一句话，每条单独一行，以「- 」开头；",
+        "- 写清时间（如 14:30）、谁做了什么或说了什么关键的话、结果如何；",
+        "- 禁止照抄对话原句，禁止写「14:30 黄豆粉：……」这种「时间 说话人：原话」格式，"
+        "也不要把原话整句引号引出来；用你自己的话复述要点；",
         "- 保留称呼和专名（人名、物件、地点按原话），不抒情、不评价、不编造；",
-        f"- 只挑值得记的事，最多 {max_items} 条，琐碎寒暄可略过；",
+        f"- 只挑值得记的事，最多 {max_items} 条，琐碎寒暄、测试记录的对话可略过；",
         "- 只输出这些以「- 」开头的条目，不要标题、不要解释。",
     ]
     prior = str(existing or "").strip()
     if prior:
         lines.append(f"\n当天已经记过的内容（不要重复）：\n{prior[-2000:]}")
-    lines.append(f"\n新增对话原话：\n{str(dialogue or '').strip()}")
+    lines.append(f"\n新增对话原话（只作概括依据，不要照抄）：\n{str(dialogue or '').strip()}")
     return "\n".join(lines)
+
+
+_RAW_ECHO_RE = re.compile(r"^\d{1,2}[:：]\d{2}\s*[^\s：:]{1,16}\s*[：:]")
+_ECHO_STRIP_RE = re.compile(r"[\s，。、；：！？,.;:!?…~～\"'“”‘’（）()\[\]【】]")
+
+
+def filter_memo_echo(entries: str, raw_texts: Sequence[str] = ()) -> str:
+    """丢掉照抄对话原话的条目：``HH:MM 说话人：……`` 形式，或与原文有整段雷同。"""
+
+    raws: list[str] = []
+    for raw in raw_texts or ():
+        norm = _ECHO_STRIP_RE.sub("", str(raw or ""))
+        if len(norm) >= 12:
+            raws.append(norm)
+    kept: list[str] = []
+    for line in str(entries or "").splitlines():
+        text = line.strip()
+        if not text:
+            continue
+        body = text[1:].strip() if text.startswith("-") else text
+        if _RAW_ECHO_RE.match(body):
+            continue
+        norm = _ECHO_STRIP_RE.sub("", body)
+        echoed = False
+        if len(norm) >= 12:
+            for raw in raws:
+                for start in range(0, len(norm) - 11, 4):
+                    if norm[start : start + 12] in raw:
+                        echoed = True
+                        break
+                if echoed:
+                    break
+        if echoed:
+            continue
+        kept.append("- " + body)
+    return "\n".join(kept)
 
 
 def cards_task(day: str, *, min_cards: int = 1, max_cards: int = 2) -> str:
@@ -89,8 +162,44 @@ def diary_style(config: Any) -> str:
     ).format(master=master, catgirl=catgirl)
 
 
+def diary_word_limit(config: Any) -> int:
+    return max(1, int(getattr(config, "diary_word_limit", 400) or 400))
+
+
+def diary_segment_budget(config: Any, segments: int) -> int:
+    """分段写时每段的字数目标：由全篇上限（默认 400 字）按段数平分，不超额。"""
+
+    total = diary_word_limit(config)
+    count = max(1, int(segments or 1))
+    per = max(40, total // count)
+    configured = int(getattr(config, "diary_segment_chars", 0) or 0)
+    if configured > 0:
+        per = min(configured, per)
+    return per
+
+
+def diary_full_task(config: Any) -> str:
+    """整篇一次生成（不分段 / 骨架失败回退）——与分段任务共用同一段素材前缀。"""
+
+    limit = diary_word_limit(config)
+    return "\n".join(
+        [
+            diary_style(config),
+            "任务：根据这份素材，写完整的一篇日记。",
+            f"硬要求：正文（含标点）合计不超过 {limit} 字，超过就是不合格；不要逐句复述对话。",
+            "严格按下面的格式输出：",
+            "心情：<一个词，例如 开心/平静/疲惫/兴奋/焦虑/难过/生气/一般>",
+            "关键词：<3~5 个词，用顿号或逗号分隔>",
+            "---",
+            "<日记正文>",
+        ]
+    )
+
+
 def diary_outline_task(config: Any, *, segments: int = 3) -> str:
-    return diary_style(config) + "\n" + diary_mod.build_outline_task(segments=segments)
+    return diary_style(config) + "\n" + diary_mod.build_outline_task(
+        segments=segments, total_chars=diary_word_limit(config)
+    )
 
 
 def diary_segment_task(
@@ -99,15 +208,17 @@ def diary_segment_task(
     total: int,
     hint: str,
     *,
-    chars: int = 220,
+    chars: int | None = None,
     outline_lines: Sequence[str] = (),
     previous_text: str = "",
 ) -> str:
+    budget = int(chars) if chars else diary_segment_budget(config, total)
     return diary_style(config) + "\n" + diary_mod.build_segment_task(
         index,
         total,
         hint,
-        chars=chars,
+        chars=budget,
+        total_chars=diary_word_limit(config),
         outline_lines=outline_lines,
         previous_text=previous_text,
     )

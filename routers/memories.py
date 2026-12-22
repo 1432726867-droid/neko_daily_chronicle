@@ -16,6 +16,7 @@ from plugin.sdk.shared.core.router import PluginRouter
 from ..chronicle import llm as llm_mod
 from ..chronicle import memo as memo_mod
 from ..chronicle import memories as mem_mod
+from ..chronicle import tasks as tasks_mod
 
 CARD_ATTEMPTS = 5  # 单日最多尝试 5 次；超时后重试，仍失败就跳过这一天
 CARD_TIMEOUT = 60.0  # 后台线程不受入口超时约束；实测该端点常在 30~40s 返回
@@ -388,7 +389,14 @@ class MemoriesRouter(PluginRouter):
             return None
 
         async def run() -> tuple[str, str, int]:
-            prompt = CARD_PROMPT.format(day=day, memo=memo_text)
+            task = CARD_PROMPT.format(day=day, memo=memo_text)
+            material = ""
+            try:
+                # 已结束的日期复用当天的共享素材包前缀，和日包任务命中同一份缓存
+                material = plugin._completed_day_material(day, memo_text)
+            except Exception:  # noqa: BLE001 - 取不到素材就退回只用备忘录
+                material = ""
+            prompt = (material + "\n" + task) if material else task
             text, reason, _ = await llm_mod.achat_completion_with_retry(
                 endpoint,
                 prompt,
@@ -397,6 +405,7 @@ class MemoriesRouter(PluginRouter):
                 temperature=0.3,
                 logger=plugin.logger,
                 retry_delay=1.0,
+                system=tasks_mod.SYSTEM if material else None,
             )
             return text or "", reason or "", 0
 

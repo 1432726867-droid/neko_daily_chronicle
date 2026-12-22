@@ -15,13 +15,13 @@
           ],
           "title": "日记正文来源",
           "default": "memor",
-          "description": "memor：以备忘录为主、对话为辅（默认）；transcript：只用原始对话；auto：自动。",
+          "description": "memor：只用当天备忘录生成（不附对话原话）；transcript：只用当天对话原话生成；auto：有备忘录时用备忘录，否则用对话原话。",
           "x-title-i18n": {
             "zh-CN": "日记正文来源",
             "en": "Diary body source"
           },
           "x-description-i18n": {
-            "zh-CN": "memor：以备忘录为主、对话为辅（默认）；transcript：只用原始对话；auto：自动。",
+            "zh-CN": "memor：只用当天备忘录生成（不附对话原话）；transcript：只用当天对话原话生成；auto：有备忘录时用备忘录，否则用对话原话。",
             "en": "memor: prioritize the memo, conversation as backup (default); transcript: raw conversation only; auto: automatic."
           }
         },
@@ -162,125 +162,6 @@
             "en": "Maximum cards produced by the daily tidy, default 2, to avoid piling up too many in one day."
           }
         },
-        "semantic_enabled": {
-          "type": "boolean",
-          "title": "启用 Basic Memory 语义检索",
-          "default": false,
-          "description": "开启后浏览页会出现「语义」检索入口：按意思找章节/日记，不要求出现原字。只在点搜索/同步时才起一次 bm 子进程，平时不常驻。",
-          "x-title-i18n": {
-            "zh-CN": "启用 Basic Memory 语义检索",
-            "en": "Enable Basic Memory semantic search"
-          },
-          "x-description-i18n": {
-            "zh-CN": "开启后浏览页会出现「语义」检索入口：按意思找章节/日记，不要求出现原字。只在点搜索/同步时才起一次 bm 子进程，平时不常驻。",
-            "en": "Shows a semantic entry on the browse page. bm runs only when you search or sync, no resident process."
-          }
-        },
-        "semantic_cli": {
-          "type": "string",
-          "title": "basic-memory 命令",
-          "default": "",
-          "description": "留空自动找 PATH 里的 basic-memory / bm。",
-          "x-title-i18n": {
-            "zh-CN": "basic-memory 命令",
-            "en": "basic-memory command"
-          },
-          "x-description-i18n": {
-            "zh-CN": "留空自动找 PATH 里的 basic-memory / bm。",
-            "en": "Empty = auto-detect basic-memory / bm on PATH."
-          }
-        },
-        "semantic_vault": {
-          "type": "string",
-          "title": "知识库目录",
-          "default": "",
-          "description": "留空则用 basic-memory 配置里的默认项目路径。",
-          "x-title-i18n": {
-            "zh-CN": "知识库目录",
-            "en": "Vault directory"
-          },
-          "x-description-i18n": {
-            "zh-CN": "留空则用 basic-memory 配置里的默认项目路径。",
-            "en": "Empty = use the default project path from basic-memory config."
-          }
-        },
-        "semantic_project": {
-          "type": "string",
-          "title": "basic-memory 项目名",
-          "default": "",
-          "description": "留空则用 basic-memory 配置里的默认项目。",
-          "x-title-i18n": {
-            "zh-CN": "basic-memory 项目名",
-            "en": "basic-memory project"
-          },
-          "x-description-i18n": {
-            "zh-CN": "留空则用 basic-memory 配置里的默认项目。",
-            "en": "Empty = use the default project."
-          }
-        },
-        "semantic_mode": {
-          "type": "string",
-          "enum": [
-            "hybrid",
-            "vector",
-            "keyword"
-          ],
-          "title": "语义检索方式",
-          "default": "hybrid",
-          "description": "hybrid：关键词 + 向量混合（默认）；vector：纯向量；keyword：纯关键词。",
-          "x-title-i18n": {
-            "zh-CN": "语义检索方式",
-            "en": "Semantic search mode"
-          },
-          "x-description-i18n": {
-            "zh-CN": "hybrid：关键词 + 向量混合（默认）；vector：纯向量；keyword：纯关键词。",
-            "en": "hybrid: keyword + vector (default); vector: vector only; keyword: keyword only."
-          }
-        },
-        "semantic_timeout": {
-          "type": "number",
-          "minimum": 5,
-          "maximum": 600,
-          "title": "单次语义检索超时（秒）",
-          "default": 45,
-          "x-title-i18n": {
-            "zh-CN": "单次语义检索超时（秒）",
-            "en": "Semantic search timeout (s)"
-          }
-        },
-        "semantic_sync_timeout": {
-          "type": "number",
-          "minimum": 60,
-          "maximum": 3600,
-          "title": "重建索引超时（秒）",
-          "default": 900,
-          "x-title-i18n": {
-            "zh-CN": "重建索引超时（秒）",
-            "en": "Reindex timeout (s)"
-          }
-        },
-        "semantic_page_size": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 200,
-          "title": "语义检索返回条数",
-          "default": 20,
-          "x-title-i18n": {
-            "zh-CN": "语义检索返回条数",
-            "en": "Semantic result limit"
-          }
-        },
-        "semantic_snippet_limit": {
-          "type": "integer",
-          "minimum": 40,
-          "maximum": 2000,
-          "title": "语义命中片段长度",
-          "default": 160,
-          "x-title-i18n": {
-            "zh-CN": "语义命中片段长度",
-            "en": "Semantic snippet length"
-          }
-        },
         "cat_diary_enabled": {
           "type": "boolean",
           "title": "是否允许猫娘自己写日记",
@@ -333,7 +214,7 @@
           "type": "boolean",
           "title": "启用放映厅",
           "description": "关闭后浏览页不显示放映厅入口，也不会读写任何放映状态；没有后台任务。",
-          "default": true,
+          "default": false,
           "x-title-i18n": {
             "zh-CN": "启用放映厅",
             "en": "Enable screening room"
@@ -365,7 +246,10 @@
         },
         "screening_default_mode": {
           "type": "string",
-          "enum": ["line", "scene"],
+          "enum": [
+            "line",
+            "scene"
+          ],
           "title": "默认放映单位",
           "default": "line",
           "description": "line：逐句；scene：按时间场景一段段推进。",
@@ -803,7 +687,11 @@
         },
         "spirit_tier": {
           "type": "integer",
-          "enum": [1, 2, 3],
+          "enum": [
+            1,
+            2,
+            3
+          ],
           "title": "叙白与猫娘档位",
           "default": 2,
           "description": "1=叙白模式（最省）：翻记录/拿照片/记忆卡/读胶囊都只由叙白开口，猫娘只留写日记、封胶囊；2=混合（默认）：口令直出和猫娘自己调工具都能用，先到先得、同一件事不重复，工具描述只留精简人设；3=猫娘模式：叙白不抢答也不露面，全靠猫娘自己调用工具，描述里只讲工具能做什么。",
@@ -814,6 +702,20 @@
           "x-description-i18n": {
             "zh-CN": "1=叙白模式（最省）：翻记录/拿照片/记忆卡/读胶囊都只由叙白开口，猫娘只留写日记、封胶囊；2=混合（默认）：口令直出和猫娘自己调工具都能用，先到先得、同一件事不重复，工具描述只留精简人设；3=猫娘模式：叙白不抢答也不露面，全靠猫娘自己调用工具，描述里只讲工具能做什么。",
             "en": "1 = spirit mode (lightest): the spirit answers all recall/photo/memory-card/capsule reads itself, the catgirl keeps only diary/capsule writes; 2 = mixed (default): both direct spirit replies and catgirl tool calls work, first-come-first-served without duplicates, with a compact persona-only tool description; 3 = catgirl mode: the spirit stays silent and hidden, the catgirl does everything via the tool, whose description only describes what the tool can do."
+          }
+        },
+        "daughter_enabled": {
+          "type": "boolean",
+          "title": "启用「女儿」小实验",
+          "default": false,
+          "description": "关闭后完全不运行：不监听启动/退出词、不读写 daughter/ 文件夹里的资料卡与记忆、不调用模型。人设卡、记忆和运行状态都在数据目录的 daughter/ 下。",
+          "x-title-i18n": {
+            "zh-CN": "启用「女儿」小实验",
+            "en": "Enable the daughter experiment"
+          },
+          "x-description-i18n": {
+            "zh-CN": "关闭后完全不运行：不监听启动/退出词、不读写 daughter/ 文件夹里的资料卡与记忆、不调用模型。人设卡、记忆和运行状态都在数据目录的 daughter/ 下。",
+            "en": "When off, the feature does nothing at all: no trigger words are watched, nothing under daughter/ is read or written, and no model is called."
           }
         },
         "diary_word_limit": {
@@ -848,7 +750,7 @@
           "minimum": 80,
           "maximum": 800,
           "title": "每段日记字数",
-          "default": 220,
+          "default": 130,
           "x-title-i18n": {
             "zh-CN": "每段日记字数",
             "en": "Chars per diary segment"

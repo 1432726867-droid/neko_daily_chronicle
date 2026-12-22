@@ -54,6 +54,7 @@ class ConfigRouter(PluginRouter):
                 "suffix": self.main_plugin.cfg.copy_phrase_suffix,
             },
             "screening_enabled": bool(self.main_plugin.cfg.screening_enabled),
+            "daughter_enabled": bool(getattr(self.main_plugin.cfg, "daughter_enabled", False)),
             "spirit_name": (
                 self.main_plugin._spirit_name()
                 if hasattr(self.main_plugin, "_spirit_name")

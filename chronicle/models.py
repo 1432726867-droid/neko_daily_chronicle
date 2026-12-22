@@ -15,8 +15,9 @@ ROLE_USER = "user"
 ROLE_ASSISTANT = "assistant"
 ROLE_SYSTEM = "system"
 ROLE_SPIRIT = "spirit"
+ROLE_DAUGHTER = "daughter"
 ROLE_UNKNOWN = "unknown"
-ROLES = (ROLE_USER, ROLE_ASSISTANT, ROLE_SYSTEM, ROLE_SPIRIT, ROLE_UNKNOWN)
+ROLES = (ROLE_USER, ROLE_ASSISTANT, ROLE_SYSTEM, ROLE_SPIRIT, ROLE_DAUGHTER, ROLE_UNKNOWN)
 
 #: 去重时两条同内容消息允许的时间偏差（秒）。用于吸收“实时捕获”与
 #: “总线轮询补录”两条来源对同一条消息产生的时间戳差异。

@@ -6,7 +6,7 @@
 * 照片按天进图集，可写「图片记忆」、随时叫叙白发到聊天里；
 * 记忆卡把值得单独记住的事做成卡片，可固定、可归档、可让叙白按序号念出来；
 * 日记分两份：插件生成的**每日日记**（「爱妻日记」）和猫娘**自己写**的日记；
-* 另有时间胶囊、放映厅、拾光对话目录、语义检索等围着同一份原始记录的功能。
+* 另有时间胶囊、放映厅、拾光对话目录等围着同一份原始记录的功能。
 
 插件按 [N.E.K.O 插件开发文档](https://project-neko.online/zh-CN/plugins/) 编写，
 使用 `NekoPluginBase` + `@message` / `@timer_interval` / `@plugin_entry` / `@llm_tool` + 静态浏览页 UI。
@@ -347,12 +347,12 @@ python tools/make_demo.py
 * 说明页与**静态浏览页**都被宿主接受：`warnings` 为空，
   `ui-info` 报告 `has_ui: true`、`ui_path: /plugin/neko_daily_chronicle/ui/`（该地址返回 200，
   含勾选框与回忆录页签）；
-* 作者已改为「随遇」、版本 0.3.0（打包 `payload_hash_verified=True`）；
+* 作者已改为「随遇」、版本 0.3.1（打包 `payload_hash_verified=True`）；
 * 真实采集已经工作：`raw/2026-10-06.jsonl` 里双方对话都在（抓到过 267 句），
   当天章节自动生成到 `chapters/2026-10-06.md`，编号与读取接口口径一致；
 * **回忆录**：`toggle_memory`/`memories` 入口在真机验证通过（收藏/取消/越界报错）；
 * **立即生成日记**：`generate_diary` 生成 356 字的猫娘第一人称日记（本地引擎、≤400 字）；
-* 291 个测试在本地 Python 3.12 下全部通过（含用替身 SDK 跑通整条入口链路的冒烟测试）。
+* 296 个测试在本地 Python 3.12 下全部通过（含用替身 SDK 跑通整条入口链路的冒烟测试）。
 
 ### 消息总线的角色信息（重要）
 

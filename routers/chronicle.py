@@ -470,7 +470,7 @@ class ChronicleRouter(PluginRouter):
             },
         },
         llm_result_fields=["date", "before_chars", "after_chars", "attempts"],
-        timeout=120.0,
+        timeout=600.0,
         metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_tidy_memo(self, date: str = "", text: str = "", **_):
@@ -485,18 +485,22 @@ class ChronicleRouter(PluginRouter):
             return Err(
                 SdkError("还没有可用的模型配置，请先在「模型配置」里填写 API 地址和密钥")
             )
-        cleaned, error, attempts_used, _sections = await self.main_plugin._tidy_memo_content(day, memo_text)
+        # 手动整理：先删掉「当天记录」旧正文，再按对话分段用模型重新概括生成
+        # （不再把整份备忘录塞给模型改写，避免长备忘录一次输出超时/跑偏）
+        cleaned, error, attempts_used = await self.main_plugin._regenerate_memo_from_dialogue(
+            day, memo_text
+        )
         if not cleaned:
-            if error == "too_different":
-                return Err(
-                    SdkError("模型返回的内容和原备忘录差异太大，已取消整理，备忘录未改动")
-                )
+            if error == "no_turns":
+                return Err(SdkError("这一天没有可用的对话原文，无法重新生成备忘录"))
+            if error == "no_llm":
+                return Err(SdkError("还没有可用的模型配置，请先在「模型配置」里填写 API 地址和密钥"))
             if error == "empty":
-                return Err(SdkError("模型返回了空内容，备忘录未改动"))
+                return Err(SdkError("模型返回了空内容，备忘录已恢复原样"))
             return Err(
                 SdkError(
                     f"模型请求失败（{llm_mod.reason_text(error)}，共尝试 {attempts_used} 次），"
-                    "备忘录未改动"
+                    "已恢复原备忘录"
                 )
             )
         memo_mod.write(self.main_plugin.store, day, cleaned)

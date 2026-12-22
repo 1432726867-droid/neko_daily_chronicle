@@ -54,6 +54,7 @@ from .chronicle import capsule as capsule_mod
 from .chronicle import catalog as catalog_mod
 from .chronicle import chapter as chapter_mod
 from .chronicle import config as config_mod
+from .chronicle import daughter as daughter_mod
 from .chronicle import diary as diary_mod
 from .chronicle import harvest, host_store
 from .chronicle import llm as llm_mod
@@ -67,6 +68,7 @@ from .chronicle import voice as voice_mod
 from .chronicle.memory import MemoryStore
 from .chronicle.models import (
     ROLE_ASSISTANT,
+    ROLE_DAUGHTER,
     ROLE_SPIRIT,
     ROLE_UNKNOWN,
     ROLE_USER,
@@ -537,6 +539,28 @@ def _catalog_reason_text(reason: str) -> str:
     if "timeout" in detail:
         return "Tk 初始化超时，请稍后重试"
     return detail[:160]
+
+
+def _clamp_preface_text(text: str, limit: int = 120) -> str:
+    """前情提要硬上限：优先在句末截断，兜底截断加省略号。"""
+
+    clean = " ".join(str(text or "").split())
+    clean = re.sub(r"^先前对话的备忘录\s*[:：]\s*", "", clean)
+    if len(clean) <= limit:
+        return clean
+    cut = clean[:limit]
+    best = -1
+    for mark in "。！？!?…":
+        pos = cut.rfind(mark)
+        if pos >= max(limit // 2, 1) and pos > best:
+            best = pos
+    if best >= 0:
+        return cut[: best + 1]
+    return cut.rstrip("，,；;、：: ") + "…"
+
+
+#: 整理结果与原备忘录的最低实义字符重合率：概括改写会换掉大量原句，0.5 太严会把正常整理判成跑偏
+MEMO_MIN_OVERLAP = 0.2
 
 
 def _text_overlap(source: str, result: str) -> float:
@@ -1030,6 +1054,7 @@ CatalogRouter = _routers.CatalogRouter
 CatDiaryRouter = _routers.CatDiaryRouter
 ChronicleRouter = _routers.ChronicleRouter
 ConfigRouter = _routers.ConfigRouter
+DaughterRouter = _routers.DaughterRouter
 ImagesRouter = _routers.ImagesRouter
 MemoriesRouter = _routers.MemoriesRouter
 ScreeningRouter = _routers.ScreeningRouter
@@ -1052,6 +1077,7 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
         CapsuleRouter,
         AuditRouter,
         CatalogRouter,
+        DaughterRouter,
     ]
 
     # ── 构造 ────────────────────────────────────────────────────────
@@ -1165,6 +1191,14 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
         self._turn_ts = 0.0
         # 拾光开启期间的命令轮询任务；关闭时为 None。
         self._catalog_watch_task: asyncio.Task | None = None
+        # 「女儿」小实验（chronicle/daughter.py）：状态锁、运行态、资料卡、生成令牌
+        # （每来一条新用户消息 +1，旧的在途生成据此作废）。
+        self._daughter_lock = threading.RLock()
+        self._daughter_state = daughter_mod.DaughterState()
+        self._daughter_card = daughter_mod.DaughterCard()
+        self._daughter_token = 0
+        self._daughter_pending: tuple[int, int] | None = None
+        self._daughter_loaded = False
 
         # 入口按功能域注册到路由；同时把入口方法挂回插件实例，
         # 让 `@llm_tool` 与既有调用方仍能通过 `self.entry_xxx(...)` 访问。
@@ -1233,6 +1267,7 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
         self._ready = True
         self._sync_catalog_watch()
         self._panel_day = local_day_key()
+        self._daughter_startup()
 
         # 重活（结算历史天 / 补录总线，可能真调 LLM，单次最长 60s）
         # 放到后台任务里跑——它们不能阻塞宿主的启动握手（只有 10s），
@@ -1366,6 +1401,7 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
         # 开关一变就启停命令轮询：关掉后不留任何后台任务。
         self._sync_catalog_watch()
         self._refresh_llm()
+        self._daughter_sync_config()
         return Ok({"status": "config_updated", "llm": self._llm_status()})
 
     # ── 数据采集 ────────────────────────────────────────────────────
@@ -1483,6 +1519,7 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
         l0_hit = l0_hit or diary_write is not None
         added = self._ingest(turns) if ingest else {}
         self._remember_routed(active)
+        daughter = None if l0_hit else self._daughter_on_turn(active)
         screening = self._maybe_pause_screening(active)
         catalog = self._maybe_open_catalog(active)
         love = None if (l0_hit or not spirit_on) else self._handle_love_diary_trigger(active)
@@ -1523,6 +1560,8 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
             result["memory_card"] = card_call
         if photo is not None:
             result["photo"] = photo
+        if daughter is not None:
+            result["daughter"] = daughter
         return result
 
     #: 主人随口一说也可能需要叙白去翻：要同时出现"找的动作"和"找的对象"。
@@ -2505,6 +2544,387 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
         except Exception as exc:  # noqa: BLE001 - 记录失败不影响对话
             self._warn_throttled("记录叙白台词失败：{}", exc)
 
+    # ── 女儿小实验（独立模块 chronicle/daughter.py；删除功能时整段摘掉即可）──
+
+    def _daughter_startup(self) -> None:
+        """启动时读入资料卡与上次运行态；重载延续状态，但不会当场出声。"""
+
+        if not getattr(self.cfg, "daughter_enabled", False) or self.data_root is None:
+            # 关闭状态：不读资料卡/记忆，也不保留运行态（避免下次打开或重载时自动接着跑）
+            with self._daughter_lock:
+                self._daughter_token += 1
+                self._daughter_pending = None
+                self._daughter_loaded = False
+                if self._daughter_state.active:
+                    self._daughter_state.active = False
+                    if self.data_root is not None:
+                        self._daughter_save_state_locked()
+            return
+        try:
+            daughter_mod.ensure_files(self.data_root)
+            self._daughter_card = daughter_mod.load_card(self.data_root)
+            self._daughter_state = daughter_mod.load_state(self.data_root)
+            self._daughter_loaded = True
+            if daughter_mod.should_auto_exit(self._daughter_state, time.time(), bool(self._cat_sleep)):
+                # 停机期间已超 1 小时 / 猫娘在睡：静默离场
+                self._daughter_leave_silently("startup")
+            else:
+                self.logger.info(
+                    "[daughter] 已加载：name={} active={} 启动词={} 退出词={}",
+                    self._daughter_card.name,
+                    self._daughter_state.active,
+                    self._daughter_card.start_words,
+                    self._daughter_card.exit_words,
+                )
+        except Exception as exc:  # noqa: BLE001 - 女儿加载失败不能影响插件启动
+            self.logger.warning("[daughter] 启动加载失败：{}", exc)
+
+    def _daughter_sync_config(self) -> None:
+        """配置热更新：关掉就彻底停（作废在途生成），打开就重新加载。"""
+
+        if not getattr(self.cfg, "daughter_enabled", False):
+            with self._daughter_lock:
+                self._daughter_token += 1
+                self._daughter_pending = None
+                self._daughter_loaded = False
+                if self._daughter_state.active:
+                    self._daughter_state.active = False
+                    if self.data_root is not None:
+                        self._daughter_save_state_locked()
+            self.logger.info("[daughter] 配置为关闭，跳过加载与监听")
+            return
+        if not self._daughter_loaded:
+            self._daughter_startup()
+            return
+        if self.data_root is not None:
+            try:
+                self._daughter_card = daughter_mod.load_card(self.data_root)
+            except Exception as exc:  # noqa: BLE001
+                self.logger.debug("[daughter] 重新读资料卡失败：{}", exc)
+
+    def _daughter_save_state_locked(self) -> None:
+        if self.data_root is None:
+            return
+        try:
+            daughter_mod.save_state(self.data_root, self._daughter_state)
+        except Exception as exc:  # noqa: BLE001 - 状态落盘失败不影响对话
+            self.logger.debug("[daughter] 保存状态失败：{}", exc)
+
+    def _daughter_leave_silently(self, reason: str) -> None:
+        """自动离场：只改状态、不出声。调用方负责持有锁或允许重入。"""
+
+        with self._daughter_lock:
+            st = self._daughter_state
+            was_active = bool(st.active)
+            st.active = False
+            self._daughter_token += 1
+            self._daughter_save_state_locked()
+        if was_active:
+            self.logger.info("[daughter] 自动离场（{}）", reason)
+
+    def _daughter_tick(self, now: float) -> None:
+        """低功耗心跳里检查自动离场条件：运行态超 1 小时，或猫娘变成猫在睡。"""
+
+        if not getattr(self.cfg, "daughter_enabled", False) or not self._daughter_loaded:
+            return
+        with self._daughter_lock:
+            st = self._daughter_state
+            if not st.active:
+                return
+            if self._cat_sleep:
+                self._daughter_leave_silently("变猫模式")
+            elif st.since > 0 and (now - st.since) >= daughter_mod.AUTO_EXIT_SECONDS:
+                self._daughter_leave_silently("超过1小时")
+
+    def _daughter_on_turn(self, turns: list[Turn]) -> dict[str, Any] | None:
+        """每条用户消息进来时调用：处理启动/退出词，运行态下找机会插一句。"""
+
+        if not getattr(self.cfg, "daughter_enabled", False):
+            return None
+        if self.store is None or self.data_root is None:
+            return None
+        user_turns = [
+            turn for turn in turns
+            if turn.role in (ROLE_USER, ROLE_UNKNOWN)
+            and not harvest.looks_like_host_prompt(turn.text)
+        ]
+        if not user_turns:
+            return None
+        text = " ".join(str(turn.text or "") for turn in user_turns)
+        anchor_ts = max((float(turn.ts or 0.0) for turn in user_turns), default=0.0)
+        now = time.time()
+        self._daughter_tick(now)
+        with self._daughter_lock:
+            if not self._daughter_loaded:
+                return None
+            card = self._daughter_card
+            st = self._daughter_state
+            kind, word = daughter_mod.detect_trigger(text, card)
+            if kind == "exit":
+                if not st.active:
+                    return {"ignored": "exit_inactive"}
+                st.active = False
+                # 状态切换才换令牌：作废上一轮还没回来的插话生成。
+                self._daughter_token += 1
+                self._daughter_pending = None
+                token = self._daughter_token
+                self._daughter_save_state_locked()
+                self._daughter_spawn("leave", token, self._turn_seq, anchor_ts)
+                return {"exit": word}
+            if kind == "start":
+                if st.active:
+                    # 已在场：重复说启动词不改变状态、也不当轮开口（测试时反复说不会刷屏）。
+                    return {"ignored": "already_active", "word": word}
+                st.active = True
+                st.since = now
+                st.last_spoke_ts = 0.0
+                self._daughter_token += 1
+                self._daughter_pending = None
+                self._daughter_save_state_locked()
+                self.logger.info("[daughter] 进入运行态（{}）", word)
+                return {"start": word}
+            if not st.active:
+                return None
+            if daughter_mod.in_cooldown(st, now):
+                return {"cooldown": True}
+            # 上一句还在生成、且用户还没说满 3 轮：等它回来，不重复开线程。
+            pending = self._daughter_pending
+            if (
+                pending is not None
+                and pending[0] == self._daughter_token
+                and not daughter_mod.is_stale(self._turn_seq, pending[1])
+            ):
+                return {"pending": True}
+            self._daughter_token += 1
+            token = self._daughter_token
+            self._daughter_pending = (token, self._turn_seq)
+            self._daughter_spawn("interject", token, self._turn_seq, anchor_ts)
+            return {"interject": True}
+
+    def _daughter_recent_lines(self, limit: int) -> list[str]:
+        """今天的最近几条对话（带说话人），供女儿接话前看上下文。"""
+
+        if self.store is None or limit <= 0:
+            return []
+        try:
+            turns = self._turns_for(local_day_key())
+        except Exception:  # noqa: BLE001
+            return []
+        lines: list[str] = []
+        for turn in turns:
+            if not turn.text or harvest.looks_like_host_prompt(turn.text):
+                continue
+            speaker = turn.display_speaker(
+                master_name=self.cfg.master_name, catgirl_name=self.cfg.catgirl_name
+            )
+            lines.append(daughter_mod.format_turn_line(speaker, turn.text))
+        return lines[-limit:]
+
+    def _daughter_wait_for_reply(self, anchor_ts: float, timeout: float) -> None:
+        """先等猫娘把用户这句话回完（最多几秒），再让她接：顺序自然、上下文也带上她的回应。"""
+
+        if anchor_ts <= 0 or timeout <= 0:
+            return
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                turns = self._turns_for(local_day_key())
+            except Exception:  # noqa: BLE001
+                return
+            if any(
+                turn.role == ROLE_ASSISTANT and float(turn.ts or 0.0) > anchor_ts
+                for turn in turns
+            ):
+                return
+            time.sleep(0.3)
+
+    def _daughter_spawn(self, kind: str, token: int, seq: int, anchor_ts: float = 0.0) -> None:
+        """在后台线程里调模型：路由线程（sync）不能阻塞，也不依赖事件循环。"""
+
+        thread = threading.Thread(
+            target=self._daughter_worker,
+            args=(kind, token, seq, anchor_ts),
+            name=f"daughter-{kind}",
+            daemon=True,
+        )
+        thread.start()
+
+    def _daughter_worker(
+        self, kind: str, token: int, seq: int, anchor_ts: float = 0.0
+    ) -> None:
+        """生成一句台词并校验新鲜度后推送；超时 / 失败 / 过期一律保持静默。"""
+
+        try:
+            with self._daughter_lock:
+                card = self._daughter_card
+                st = self._daughter_state
+                if kind == "interject" and not st.active:
+                    return
+                if kind == "leave" and st.active:
+                    return
+            if kind == "interject":
+                # 先让猫娘回完用户这句，女儿再插话；等不到就直接生成。
+                self._daughter_wait_for_reply(anchor_ts, daughter_mod.REPLY_WAIT_SECONDS)
+            memory = daughter_mod.load_memory(self.data_root) if self.data_root else []
+            lines = self._daughter_recent_lines(card.recent_turns)
+            prompt = daughter_mod.build_prompt(
+                card,
+                memory,
+                lines,
+                kind=kind,
+                master_name=self.cfg.master_name,
+                catgirl_name=self.cfg.catgirl_name,
+            )
+            endpoint = self.llm_endpoint
+            line = ""
+            if endpoint is not None:
+                text, reason = llm_mod.chat_completion(
+                    endpoint,
+                    prompt,
+                    timeout=min(float(getattr(self.cfg, "llm_timeout_seconds", 20.0) or 20.0), 20.0),
+                    temperature=0.8,
+                    logger=self.logger,
+                    system=daughter_mod.build_system(
+                        card,
+                        master_name=self.cfg.master_name,
+                        catgirl_name=self.cfg.catgirl_name,
+                    ),
+                )
+                if text:
+                    line = daughter_mod.clean_reply(text, card.name, card.max_chars)
+                else:
+                    self.logger.info("[daughter] {} 生成失败（{}），保持静默", kind, reason)
+            else:
+                self.logger.info("[daughter] 没有可用的模型端点，保持静默")
+            if kind == "leave" and not line:
+                line = daughter_mod.clean_reply(card.leave_fallback, card.name, card.max_chars)
+            if not line:
+                return
+            now = time.time()
+            with self._daughter_lock:
+                if not getattr(self.cfg, "daughter_enabled", False) or token != self._daughter_token:
+                    self.logger.info("[daughter] {} 已过期（新消息/话题变了/功能关闭），作废", kind)
+                    return
+                st = self._daughter_state
+                if kind == "leave":
+                    if st.active:
+                        return
+                else:
+                    if not st.active:
+                        return
+                    if self._cat_sleep or daughter_mod.should_auto_exit(st, now, False):
+                        return
+                    if daughter_mod.is_stale(self._turn_seq, seq):
+                        self.logger.info("[daughter] 用户又说了几轮，这句作废")
+                        return
+                    if daughter_mod.in_cooldown(st, now):
+                        return
+                body = f"{card.name}：{line}"
+                if not self._push_daughter_line(body):
+                    self.logger.info("[daughter] 推送失败，未记录：{}", body[:120])
+                    return
+                self._record_daughter_line(card.name, line)
+                if kind == "interject":
+                    st.last_spoke_ts = now
+                    self._daughter_save_state_locked()
+                self.logger.info("[daughter] {} 已递送：{}", kind, body[:160])
+        except Exception as exc:  # noqa: BLE001 - 后台生成异常不能影响插件
+            self.logger.warning("[daughter] 生成线程异常：{}", exc)
+        finally:
+            with self._daughter_lock:
+                if self._daughter_pending is not None and self._daughter_pending[0] == token:
+                    self._daughter_pending = None
+
+    def _push_daughter_line(self, body: str) -> bool:
+        """把女儿的一句台词显示在聊天里，并让猫娘自然接她的话（进上下文 + 起一轮）。"""
+
+        try:
+            result = self._push_message_compat(
+                source=PLUGIN_ID,
+                visibility=["chat"],
+                ai_behavior="respond",
+                parts=[{"type": "text", "text": body}],
+                priority=5,
+            )
+        except Exception as exc:  # noqa: BLE001 - 推送失败保持静默
+            self.logger.warning("[daughter] 推送异常：{}", exc)
+            return False
+        if isinstance(result, dict) and not result.get("submitted", False):
+            self.logger.info("[daughter] 推送未提交：{}", result.get("reason"))
+            return False
+        return True
+
+    def _record_daughter_line(self, name: str, line: str) -> None:
+        """女儿台词进原始记录：独立说话人（role=daughter, speaker=名字），不混成叙白。"""
+
+        if self.store is None:
+            return
+        try:
+            self.store.append_turns(
+                [
+                    Turn(
+                        ts=time.time(),
+                        text=line,
+                        role=ROLE_DAUGHTER,
+                        speaker=name,
+                        source="daughter",
+                    )
+                ]
+            )
+        except Exception as exc:  # noqa: BLE001 - 记录失败不影响对话
+            self.logger.debug("[daughter] 记录台词失败：{}", exc)
+
+    def daughter_page_payload(self) -> dict[str, Any]:
+        """浏览页「女儿」页面要的全部数据：开关、资料卡、记忆原文、运行状态。"""
+
+        enabled = bool(getattr(self.cfg, "daughter_enabled", False))
+        card = daughter_mod.DaughterCard()
+        memory_text = ""
+        state = daughter_mod.DaughterState()
+        if enabled and self.data_root is not None:
+            try:
+                daughter_mod.ensure_files(self.data_root)
+                card = daughter_mod.load_card(self.data_root)
+                memory_text = daughter_mod.load_memory_text(self.data_root)
+                with self._daughter_lock:
+                    state = self._daughter_state if self._daughter_loaded else daughter_mod.load_state(self.data_root)
+            except Exception as exc:  # noqa: BLE001 - 页面读取失败不抛给宿主
+                self.logger.debug("[daughter] 读取页面数据失败：{}", exc)
+        return {
+            "enabled": enabled,
+            "name": card.name if enabled else "",
+            "card": card.to_dict(),
+            "memory_text": memory_text,
+            "state": {
+                "active": bool(state.active),
+                "since": float(state.since or 0.0),
+                "last_spoke_ts": float(state.last_spoke_ts or 0.0),
+            },
+        }
+
+    def daughter_save_page(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """浏览页保存资料卡与记忆；下一句生成立刻用新卡。"""
+
+        if not getattr(self.cfg, "daughter_enabled", False) or self.data_root is None:
+            raise RuntimeError("女儿功能已关闭，请先在插件配置里打开")
+        card = daughter_mod.DaughterCard.from_mapping(payload)
+        if not card.name:
+            raise RuntimeError("名字不能为空")
+        daughter_mod.save_card(self.data_root, card)
+        if "memory_text" in payload:
+            daughter_mod.save_memory_text(self.data_root, payload.get("memory_text"))
+        with self._daughter_lock:
+            self._daughter_card = card
+        return self.daughter_page_payload()
+
+    def daughter_force_exit(self) -> dict[str, Any]:
+        """手动让女儿离场（不出声），供测试或页面上的「让她先离场」按钮使用。"""
+
+        if getattr(self.cfg, "daughter_enabled", False) and self.data_root is not None and self._daughter_loaded:
+            with self._daughter_lock:
+                self._daughter_leave_silently("手动离场")
+        return self.daughter_page_payload()
+
     def _recent_assistant_turns(self, window: float = 600.0) -> list[Turn]:
         """今天最近几条猫娘的发言（用于避免动作撞车 / 她已经答过就不重复开口）。"""
 
@@ -2711,6 +3131,7 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
         if not self._ready or self.store is None:
             return Ok({"skipped": "not_ready"})
         now = time.time()
+        self._daughter_tick(now)
         if now < self._route_next_at:
             return Ok({"skipped": "backoff"})
         result = await self._harvest_from_bus()
@@ -2916,7 +3337,8 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
         if not existing:
             if not text:
                 return {"skipped": True, "reason": "no_system_memo"}
-            result = memo_mod.write_preface(self.store, day, text)
+            preface = await self._summarize_preface(day, text)
+            result = memo_mod.write_preface(self.store, day, preface)
             # 前情提要覆盖到此刻为止：把当前轮次数记作游标，之后只总结这之后的新对话。
             self._set_memo_turns_cursor(day, len(self._turns_for(day)))
             return {"day": day, **result}
@@ -2933,6 +3355,32 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
         result = memo_mod.append_deduped(self.store, day, text)
         return {"day": day, **result}
 
+    async def _summarize_preface(self, day: str, text: str) -> str:
+        """宿主整段备忘录 → 约 100 字前情提要（有模型让模型概括，失败则本地按句截断）。"""
+
+        raw = " ".join(str(text or "").split())
+        raw = re.sub(r"^先前对话的备忘录\s*[:：]\s*", "", raw)
+        target = int(getattr(tasks_mod, "PREFACE_TARGET_CHARS", 100) or 100)
+        if len(raw) <= target:
+            return raw
+        self._refresh_llm()
+        if self.llm_endpoint is not None:
+            out, reason, _ = await self._llm_task(
+                day=day,
+                task=tasks_mod.preface_task(raw, limit=target),
+                material="",
+                label="memo_preface",
+                timeout=min(float(self.cfg.llm_timeout_seconds), 30.0),
+                temperature=0.3,
+                attempts=2,
+            )
+            cleaned = " ".join(str(out or "").split()).strip("“”\"' ")
+            cleaned = re.sub(r"^(?:前情提要|摘要|总结)\s*[:：]\s*", "", cleaned)
+            if len(cleaned) >= 8:
+                return _clamp_preface_text(cleaned, target + 30)
+            self.logger.warning("前情提要压缩失败（{}），改用本地截断", reason or "empty")
+        return _clamp_preface_text(raw, target + 10)
+
     def _set_memo_turns_cursor(self, day: str, count: int) -> None:
         """记录某天已经整理进备忘录的轮次数量（只保留最近 5 天）。"""
 
@@ -2948,11 +3396,21 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
         except Exception as exc:  # noqa: BLE001 - 游标记不上最多下次重做，不影响对话
             self._warn_throttled("保存备忘录游标失败：{}", exc)
 
-    async def _generate_memo_from_turns(self, day: str) -> dict | None:
-        """用当天**新增对话**生成「当天记录」条目；没模型/没新对话返回 None 或提示。
+    async def _generate_memo_from_turns(
+        self,
+        day: str,
+        *,
+        material: str = "",
+        max_chars: int = 6000,
+        max_items: int = 6,
+        timeout: float | None = None,
+        attempts: int | None = None,
+    ) -> dict | None:
+        """用当天**新增对话**概括出「当天记录」条目；没模型/没新对话返回 None 或提示。
 
         只在备忘录已经是新格式（有【前情提要】或【当天记录】标题）时工作——旧格式的
         历史日期保持原样，交给「整理备忘录」去处理。
+        ``material`` 传入当天素材包时与标题/卡片/日记共用同一段前缀（缓存命中）。
         """
 
         if self.store is None:
@@ -2983,28 +3441,45 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
                 )
                 text = reader_mod.clamp_text(turn.text, 300)
                 line = f"{stamp} {speaker}：{text}"
-                if total_chars + len(line) > 6000:
+                if dialogue_parts and total_chars + len(line) > max(500, int(max_chars or 6000)):
                     break
                 dialogue_parts.append(line)
                 total_chars += len(line)
             if not dialogue_parts:
                 return {"generated": 0, "reason": "no_new_turns"}
-            cleaned, reason, _ = await llm_mod.achat_completion_with_retry(
-                self.llm_endpoint,
-                tasks_mod.memo_dialogue_task(
-                    day, "\n".join(dialogue_parts), existing=records[-2000:]
+            cleaned, reason, attempts_used = await self._llm_task(
+                day=day,
+                task=tasks_mod.memo_dialogue_task(
+                    day, "\n".join(dialogue_parts), existing=records[-2000:], max_items=max_items
                 ),
-                attempts=int(self.cfg.llm_retry_attempts or 3),
-                timeout=min(float(self.cfg.llm_timeout_seconds), 35.0),
+                material=material,
+                label="memo_records",
+                timeout=(
+                    float(timeout)
+                    if timeout is not None
+                    else min(float(self.cfg.llm_timeout_seconds), 35.0)
+                ),
                 temperature=0.3,
-                logger=self.logger,
-                retry_delay=1.0,
+                attempts=(
+                    int(attempts)
+                    if attempts is not None
+                    else int(self.cfg.llm_retry_attempts or 3)
+                ),
             )
             if not cleaned:
                 self.logger.warning("备忘录按对话生成失败：{}（{}）", day, reason)
-                return {"generated": 0, "reason": reason or "model_failed"}
+                return {"generated": 0, "reason": reason or "model_failed", "attempts": attempts_used}
             entries = tasks_mod.parse_memo(cleaned)
-            appended = memo_mod.append_records(self.store, day, entries)
+            kept = tasks_mod.filter_memo_echo(
+                entries, [turn.text for turn in new_turns[: len(dialogue_parts)]]
+            )
+            if entries and not kept:
+                self.logger.warning(
+                    "备忘录按对话生成：模型照抄了对话原文，已丢弃本次结果（{}）", day
+                )
+                return {"generated": 0, "reason": "echoed_raw", "attempts": attempts_used}
+            appended = memo_mod.append_records(self.store, day, kept)
+            # 游标按实际送进模型的对话条数推进（照抄被丢弃时不推进，下次重试）
             counted = len(dialogue_parts)
             self._set_memo_turns_cursor(day, cursor + counted)
             self.logger.info(
@@ -3015,12 +3490,87 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
                 "generated": len(appended.get("lines") or []),
                 "turns": counted,
                 "added": bool(appended.get("added")),
+                "attempts": attempts_used,
             }
         except Exception as exc:  # noqa: BLE001 - 生成失败交给去重兜底
             self.logger.warning("备忘录按对话生成异常：{}（{}）", day, exc)
             return {"generated": 0, "reason": "exception"}
         finally:
             self._memo_gen_lock.release()
+
+    async def _regenerate_memo_from_dialogue(
+        self, day: str, memo_text: str = ""
+    ) -> tuple[str | None, str, int]:
+        """清空「当天记录」的旧正文，再按分段对话用模型重新概括生成（手动整理走这条）。
+
+        保留【前情提要】；对话按约 4500 字一批送模型，每批输出若干条概括，逐批追加。
+        某批失败时已生成的批次保留在备忘录里，返回错误码提示未完成。
+        """
+
+        if self.store is None:
+            return None, "not_ready", 0
+        self._refresh_llm()
+        if self.llm_endpoint is None:
+            return None, "no_llm", 0
+        turns = self._turns_for(day)
+        if not turns:
+            return None, "no_turns", 0
+        existing = memo_mod.read(self.store, day).strip() or str(memo_text or "").strip()
+        preface, _old_records = memo_mod.split_sections(existing)
+        if not preface and existing:
+            # 旧格式没有分区标题：把旧内容整体留作前情提要，不清空它
+            preface = existing
+        # 先删掉旧的当天记录正文
+        memo_mod.write(self.store, day, memo_mod.compose(preface, ""))
+        self._set_memo_turns_cursor(day, 0)
+
+        total_items = 0
+        total_attempts = 0
+        chunks = 0
+        max_chunks = 14
+        last_reason = ""
+        while chunks < max_chunks:
+            result = await self._generate_memo_from_turns(
+                day,
+                material="",
+                max_chars=4500,
+                max_items=8,
+                timeout=45.0,
+                attempts=2,
+            )
+            if result is None:
+                last_reason = "model_unavailable"
+                break
+            total_attempts += int(result.get("attempts") or 0)
+            reason = str(result.get("reason") or "")
+            if reason == "no_new_turns":
+                last_reason = ""
+                break
+            if reason or not result.get("turns"):
+                last_reason = reason or "model_failed"
+                break
+            chunks += 1
+            total_items += int(result.get("generated") or 0)
+            last_reason = ""
+        else:
+            last_reason = "too_many_chunks"
+
+        final = memo_mod.read(self.store, day).strip()
+        if chunks == 0 or total_items == 0:
+            # 没生成出任何条目：把清空前的原文恢复回去，避免丢内容
+            if existing:
+                memo_mod.write(self.store, day, existing)
+            return None, last_reason or "empty", max(1, total_attempts)
+        if last_reason:
+            self.logger.warning(
+                "备忘录分段重生成未全部完成：{}（已完成 {} 批 / {} 条，原因 {}）",
+                day, chunks, total_items, last_reason,
+            )
+            return final, f"partial:{last_reason}", max(1, total_attempts)
+        self.logger.info(
+            "备忘录已按对话分段重新生成：{}（{} 批 / {} 条）", day, chunks, total_items
+        )
+        return final, "", max(1, total_attempts)
 
     @timer_interval(id="capsule_tick", seconds=3600, auto_start=True)
     async def capsule_tick(self, **_):
@@ -3195,10 +3745,12 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
         # 新格式备忘录：【前情提要】原样不动，只把「当天记录」交给模型整理
         preface, records = memo_mod.split_sections(memo_text)
         target = records if (preface and records) else memo_text
-        prompt = (
-            f"下面是 {day} 的备忘录。请输出三段内容，用【】标记分段，不要输出其他解释。\n"
+        task = (
+            f"任务：整理 {day} 的备忘录。请输出三段内容，用【】标记分段，不要输出其他解释。\n"
             "第一段【备忘录】：合并内容重复或语义相同的条目，只保留信息最完整的一条；"
-            "去掉口头禅、语气词和啰嗦表达；保留所有有效信息和事实，不要编造；"
+            "去掉口头禅、语气词和啰嗦表达；一律改写成第三人称的概括记事句，"
+            "不要照抄对话原句，不要保留「时间 说话人：原话」这种对话复述形式；"
+            "保留所有有效信息、称呼和专名，不要编造；"
             "每条单独一行并以「- 」开头。\n"
             "第二段【章节标题】：一行、8~16 字，能看出那天最特别的事；"
             "不要用「整理」「总结」「本文」这类词。\n"
@@ -3208,17 +3760,19 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
             "地点只写备忘录里明确出现的地点，没有就留空，不要编造；"
             "发生了什么 60~150 字，写清何时、何地、发生了什么、结果如何，不抒情、不加比喻；"
             "标签 1~3 个短词。没有值得单独记住的事就整段不输出。\n\n"
-            f"原始备忘录：\n{target}"
+            f"原始备忘录（前情提要已另存，不用输出）：\n{target}"
         )
-        # 单次 35s，默认最多 3 次（加退避约 108s），仍小于入口的 120s 超时预算
-        cleaned, reason, attempts_used = await llm_mod.achat_completion_with_retry(
-            self.llm_endpoint,
-            prompt,
-            attempts=int(self.cfg.llm_retry_attempts or 3),
-            timeout=min(float(self.cfg.llm_timeout_seconds), 35.0),
+        # 手动整理是入口内的短任务，不塞整份当天素材：
+        # 只带当前备忘录 + 同一写作规范；长备忘录模型可能要 1 分钟以上，单次放宽到 90s，
+        # 最多试 2 次（入口超时已放到 300s，留足余量）
+        cleaned, reason, attempts_used = await self._llm_task(
+            day=day,
+            task=task,
+            material="",
+            label="memo_tidy",
+            timeout=min(float(self.cfg.llm_timeout_seconds), 90.0),
             temperature=0.3,
-            logger=self.logger,
-            retry_delay=1.0,
+            attempts=min(int(self.cfg.llm_retry_attempts or 3), 2),
         )
         if not cleaned:
             return None, reason or "model_failed", attempts_used, {}
@@ -3232,7 +3786,7 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
         memo_out = str(sections.get("memo") or "").strip()
         if not memo_out:
             return None, "empty", attempts_used, {}
-        if _text_overlap(target, memo_out) < 0.5:
+        if _text_overlap(target, memo_out) < MEMO_MIN_OVERLAP:
             self.logger.warning("整理结果与原备忘录差异过大，已放弃写回：{}", day)
             return None, "too_different", attempts_used, {}
         if preface:
@@ -5761,6 +6315,27 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
             )
         return text
 
+    def _material_text(self, day: str, turns, stats, memo_text: str = "") -> str:
+        """已结束的日期落盘复用（缓存靠它）；今天的临时用不落盘，免得把半天的素材冻住。"""
+
+        if day < local_day_key():
+            return self._material_for(day, turns, stats, memo_text)
+        return material_mod.build(day, turns, stats, self.cfg, memo=memo_text)
+
+    def _completed_day_material(self, day: str, memo_text: str = "") -> str:
+        """某天已结束时的共享素材包；没有原话/不是过去日期返回空串。"""
+
+        if self.store is None or not day or day >= local_day_key():
+            return ""
+        raw = self.store.load_turns(day)
+        if not raw:
+            return ""
+        turns = harvest.resolve_roles(
+            raw, master_name=self.cfg.master_name, catgirl_name=self.cfg.catgirl_name
+        )
+        stats = diary_mod.analyze_day(day, turns, self.cfg)
+        return self._material_for(day, turns, stats, memo_text)
+
     def _record_llm_call(
         self,
         day: str,
@@ -5848,29 +6423,39 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
 
         segment_count = int(getattr(self.cfg, "diary_segments", 1) or 1)
         stats = prepared.get("stats")
-        if segment_count <= 1 or stats is None:
-            meta: dict[str, Any] = {}
-            text, reason = await llm_mod.achat_completion(
-                endpoint,
-                prepared["prompt"],
-                timeout=self.cfg.llm_timeout_seconds,
+        if stats is not None:
+            source = str(getattr(self.cfg, "diary_source", "memor") or "memor").lower()
+            memo_text = str(prepared.get("memo") or "").strip()
+            if source in ("memor", "auto") and memo_text:
+                # 备忘录路线：只用统计 + 当天备忘录，不附对话原话
+                material = material_mod.build_memo_pack(day, stats, memo_text, self.cfg)
+            elif not material:
+                # 对话原话路线：只用统计 + 当天原话
+                material = self._material_text(
+                    day, prepared.get("turns") or [], stats, memo_text
+                )
+        timeout = float(self.cfg.llm_timeout_seconds)
+
+        async def _whole(reason_note: str = "") -> tuple[str | None, str]:
+            # 整篇一次生成也走同一份素材 + SYSTEM，与标题/卡片/分段共用前缀缓存
+            text, reason, _ = await self._llm_task(
+                day=day,
+                task=tasks_mod.diary_full_task(self.cfg),
+                material=material or "",
+                label="diary_single",
+                timeout=timeout,
                 temperature=self.cfg.llm_temperature,
-                logger=self.logger,
-                meta=meta,
+                attempts=1,
             )
-            self._record_llm_call(day, "diary_single", meta, ok=bool(text), reason=reason)
             return text, reason
 
-        timeout = float(self.cfg.llm_timeout_seconds)
-        if not material:
-            material = self._material_for(
-                day, prepared["turns"], stats, prepared.get("memo", "")
-            )
+        if segment_count <= 1 or stats is None:
+            return await _whole()
 
         outline, reason, _ = await self._llm_task(
             day=day,
             task=tasks_mod.diary_outline_task(self.cfg, segments=segment_count),
-            material=material,
+            material=material or "",
             label="diary_outline",
             timeout=min(timeout, 60.0),
             temperature=self.cfg.llm_temperature,
@@ -5878,13 +6463,7 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
         )
         if not outline:
             self.logger.warning("{} 日记骨架失败（{}），退回整篇生成", day, reason)
-            return await llm_mod.achat_completion(
-                endpoint,
-                prepared["prompt"],
-                timeout=timeout,
-                temperature=self.cfg.llm_temperature,
-                logger=self.logger,
-            )
+            return await _whole("outline_failed")
 
         hints = diary_mod.parse_outline(outline, segment_count)
         if not hints:
@@ -5892,15 +6471,9 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
                 "{} 日记骨架解析不出 {} 行时间线，退回整篇生成：{}",
                 day, segment_count, outline[:120],
             )
-            return await llm_mod.achat_completion(
-                endpoint,
-                prepared["prompt"],
-                timeout=timeout,
-                temperature=self.cfg.llm_temperature,
-                logger=self.logger,
-            )
+            return await _whole("outline_unparsed")
 
-        segment_chars = int(getattr(self.cfg, "diary_segment_chars", 220) or 220)
+        segment_chars = tasks_mod.diary_segment_budget(self.cfg, segment_count)
         parts: list[str] = []
         for index, hint in enumerate(hints, start=1):
             text, reason, _ = await self._llm_task(
@@ -5914,7 +6487,7 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
                     outline_lines=hints,
                     previous_text="\n\n".join(parts),
                 ),
-                material=material,
+                material=material or "",
                 label=f"diary_seg{index}",
                 timeout=timeout,
                 temperature=self.cfg.llm_temperature,
@@ -5925,20 +6498,14 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
                     "{} 日记第 {}/{} 段失败（{}），退回整篇生成",
                     day, index, segment_count, reason,
                 )
-                return await llm_mod.achat_completion(
-                    endpoint,
-                    prepared["prompt"],
-                    timeout=timeout,
-                    temperature=self.cfg.llm_temperature,
-                    logger=self.logger,
-                )
+                return await _whole("segment_failed")
             parts.append(text.strip())
 
         keywords = "、".join(term for term, _ in stats.keywords[:5])
         body = "\n\n".join(parts)
         self.logger.info(
-            "{} 日记分段写完：{} 段，模型调用 {} 次（素材前缀复用，第 2 刀起命中缓存）",
-            day, len(parts), len(parts) + 1,
+            "{} 日记分段写完：{} 段（每段约 {} 字，全篇上限 {} 字），模型调用 {} 次",
+            day, len(parts), segment_chars, tasks_mod.diary_word_limit(self.cfg), len(parts) + 1,
         )
         return f"心情：{stats.mood_label}\n关键词：{keywords}\n---\n{body}", ""
 
@@ -5952,11 +6519,13 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
         with_diary: bool = True,
         slow: bool = False,
     ) -> dict:
-        """「前一天」的整理总包：标题 → 备忘录 → 记忆卡 → 日记，共用一份素材。
+        """「前一天」的整理总包：备忘录补充 → 备忘录整理 → 标题 → 记忆卡 → 日记。
 
         约束（缓存与可复现的前提）：
         - 只处理 ``day < 今天`` 里**指定的一天**，调用方默认传昨天；
-        - 素材包落盘后不再重建，所以同一天内所有调用前缀逐字节相同；
+        - 先把素材包落盘（此后不再重建），所有任务共用同一段逐字节相同的前缀，
+          第一刀付全价、其余各刀命中前缀缓存；
+        - 按依赖排序：先补齐/整理备忘录，再从同一素材出标题、记忆卡、日记；
         - 逐个任务串行执行，单任务失败只重试它自己，不牵连其他任务；
         - 已完成的环节跳过，失败的下个心跳继续（素材仍相同，缓存继续命中）。
         """
@@ -5979,45 +6548,42 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
             raw_turns, master_name=self.cfg.master_name, catgirl_name=self.cfg.catgirl_name
         )
         stats = diary_mod.analyze_day(day, turns, self.cfg)
-        # 有模型时把还没进备忘录的新对话补成「当天记录」（旧格式/没有前情提要的天不动）
-        await self._generate_memo_from_turns(day)
+        # 素材包最先生成并落盘：后面每个模型任务（包括补备忘录）都用它当前缀
         memo_text = memo_mod.read(self.store, day)
         material = await asyncio.to_thread(self._material_for, day, turns, stats, memo_text)
 
         result: dict[str, Any] = {"day": day, "status": "done", "tasks": {}}
         memories_path = memories_mod.path_for(self.data_root)
-        state = self.store.load_state()
         # 历史补录的老日期素材普遍更长（1 万 token 以上），预填充就要一两分钟，
         # 沿用日常超时会让第一次调用必然打空，所以补录时单独放宽。
         task_timeout = max(float(self.cfg.llm_timeout_seconds), 240.0) if slow else float(self.cfg.llm_timeout_seconds)
 
-        # 1) 章节标题
-        if not with_title or memories_mod.title_suggestion(memories_path, day):
-            result["tasks"]["title"] = "skipped"
-        else:
-            text, reason, _ = await self._llm_task(
-                day=day,
-                task=tasks_mod.title_task(day),
-                material=material,
-                label="title",
-                timeout=60.0,
-                temperature=0.4,
+        # 1) 备忘录补充：把还没进备忘录的新对话概括成「当天记录」（旧格式/没有前情提要的天不动）
+        records_result = await self._generate_memo_from_turns(day, material=material)
+        if records_result is not None and records_result.get("generated"):
+            memo_text = memo_mod.read(self.store, day)
+            result["tasks"]["memo_records"] = f"ok:{records_result.get('generated')}"
+        elif records_result is not None and records_result.get("reason") not in (None, "no_new_turns"):
+            reason = records_result.get("reason")
+            result["tasks"]["memo_records"] = (
+                f"skipped:{reason}" if reason == "busy" else f"failed:{reason}"
             )
-            title = tasks_mod.parse_title(text or "")
-            if title:
-                memories_mod.save_title_suggestion(memories_path, day, title)
-                result["tasks"]["title"] = "ok"
-            else:
-                result["tasks"]["title"] = f"failed:{reason or 'empty'}"
+        else:
+            result["tasks"]["memo_records"] = "skipped"
 
-        # 2) 备忘录整理（只做去重归一，不改事实；差太多就放弃）
+        # 2) 备忘录整理（只做去重 + 改写概括，不改事实；差太多就放弃）
         tidied_now = False
+        state = self.store.load_state()
         if not with_memo or not memo_text or memo_mod.read_tidy_mark(self.store, day):
             result["tasks"]["memo"] = "skipped"
+        elif day in {str(x) for x in (state.get("memo_tidy_pause_days") or [])}:
+            # 手动暂停某一天的自动整理（状态文件 memo_tidy_pause_days），方便人工测试
+            result["tasks"]["memo"] = "skipped:paused"
+            self.logger.info("{} 备忘录整理已暂停（memo_tidy_pause_days），跳过自动整理", day)
         else:
             text, reason, _ = await self._llm_task(
                 day=day,
-                task=tasks_mod.memo_task(day),
+                task=tasks_mod.memo_task(day, memo_text),
                 material=material,
                 label="memo",
                 timeout=task_timeout,
@@ -6028,7 +6594,7 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
             overlap_base = memo_records if (memo_preface and memo_records) else memo_text
             if not cleaned:
                 result["tasks"]["memo"] = f"failed:{reason or 'empty'}"
-            elif _text_overlap(overlap_base, cleaned) < 0.5:
+            elif _text_overlap(overlap_base, cleaned) < MEMO_MIN_OVERLAP:
                 self.logger.warning("{} 整理结果与原备忘录差异过大，已放弃写回", day)
                 result["tasks"]["memo"] = "failed:too_different"
             else:
@@ -6047,7 +6613,27 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
                 result["tasks"]["memo"] = "ok"
                 self.logger.info("{} 备忘录已整理：{} 字", day, len(cleaned))
 
-        # 3) 记忆卡（每天最多试一次，避免"这天确实没事"被反复重试）
+        # 3) 章节标题（与前面同一份素材前缀）
+        if not with_title or memories_mod.title_suggestion(memories_path, day):
+            result["tasks"]["title"] = "skipped"
+        else:
+            text, reason, _ = await self._llm_task(
+                day=day,
+                task=tasks_mod.title_task(day),
+                material=material,
+                label="title",
+                timeout=60.0,
+                temperature=0.4,
+            )
+            title = tasks_mod.parse_title(text or "")
+            if title:
+                memories_mod.save_title_suggestion(memories_path, day, title)
+                result["tasks"]["title"] = "ok"
+            else:
+                result["tasks"]["title"] = f"failed:{reason or 'empty'}"
+
+        # 4) 记忆卡（每天最多试一次，避免"这天确实没事"被反复重试）
+        state = self.store.load_state()
         cards_now = [
             card
             for card in memories_mod.load(memories_path).get("cards", [])
@@ -6087,7 +6673,7 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
                 f"ok:{saved}" if text else f"failed:{reason or 'empty'}"
             )
 
-        # 4) 日记
+        # 5) 日记（整篇/分段都只用同一份素材前缀）
         if not with_diary or self.store.has_diary(day):
             result["tasks"]["diary"] = "skipped"
         else:
@@ -6095,9 +6681,6 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
                 "turns": turns,
                 "stats": stats,
                 "memo": memo_text,
-                "prompt": diary_mod.build_llm_prompt(
-                    day, turns, stats, self.cfg, memo=memo_text
-                ),
             }
             llm_raw, reason = await self._llm_diary(day, prepared, material=material)
             if not llm_raw:
@@ -6354,24 +6937,19 @@ class NekoDailyChroniclePlugin(NekoPluginBase):
         else:
             chapter_markdown = self.store.read_chapter(day) or ""
 
-        # 日记来源：备忘录为主、对话为辅（任务改动）——读当天备忘录正文作主干
-        prompt = ""
+        # 模型生成只走素材包 + 任务尾巴（见 _llm_diary），这里只准备统计与备忘录
         stats = None
         memo_text = ""
         use_model = bool(needs_diary and use_llm and self.llm_endpoint is not None)
         if use_model:
             stats = diary_mod.analyze_day(day, turns, self.cfg)
             memo_text = memo_mod.read(self.store, day)
-            prompt = diary_mod.build_llm_prompt(
-                day, turns, stats, self.cfg, memo=memo_text
-            )
 
         return {
             "turns": turns,
             "chapter_markdown": chapter_markdown,
             "needs_diary": needs_diary,
             "use_model": use_model,
-            "prompt": prompt,
             "stats": stats,
             "memo": memo_text,
         }

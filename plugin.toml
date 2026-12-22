@@ -21,7 +21,7 @@ keywords = [
     "日記",
     "일기",
 ]
-version = "0.3.0"
+version = "0.3.1"
 type = "plugin"
 entry = "plugin.plugins.neko_daily_chronicle:NekoDailyChroniclePlugin"
 
@@ -73,7 +73,6 @@ timeout = 60
 "plugin_sdk.main_agent.messages:push" = { reason = "把叙白的耳语和时间胶囊到期提醒推送到与猫娘的对话里" }
 
 [permissions.ask]
-"system.process:spawn" = { reason = "开启语义检索时调用 basic-memory CLI 建索引和检索，默认关闭" }
 "system.network:connect" = { reason = "调用主人在插件配置里指定的模型端点生成日记与记忆卡" }
 
 # ─────────────────────────────────────────────────────────────────────
@@ -87,7 +86,7 @@ chapters_dir = "chapters"
 diary_dir = "diary"
 capsule_dir = "capsules"
 # 放映厅：每天保存看到第几条、停靠点与手记；关闭时不启动任何后台任务
-screening_enabled = true
+screening_enabled = false
 screening_dir = "screenings"
 screening_page_size = 60
 screening_default_mode = "line"
@@ -129,7 +128,7 @@ diary_language = "zh-CN"
 diary_title_format = "{date} · 日记"
 keyword_top_n = 8
 highlight_top_n = 5
-# 日记正文来源：memor = 以备忘录为主、对话为辅（默认）；transcript = 只用原始对话
+# 日记正文来源：memor = 只用当天备忘录；transcript = 只用当天对话原话；auto = 有备忘录用备忘录，否则用原话
 diary_source = "memor"
 # 备忘录抓取策略：tail = 末段锚点定位（只追新增段，默认）；line = 逐行去重；append = 整段追加
 memo_append_mode = "tail"
@@ -137,7 +136,7 @@ memo_append_mode = "tail"
 diary_word_limit = 400
 # 分段写日记：1 = 整篇一次生成；2~4 = 先出骨架再逐段写（共享同一素材前缀，命中前缀缓存）
 diary_segments = 3
-diary_segment_chars = 220
+diary_segment_chars = 130
 llm_max_chars = 24000
 # 单次请求超时：长日记/长备忘在慢模型上要留够时间（150 秒 ≈ 400 字仍够用）
 llm_timeout_seconds = 150.0
@@ -165,16 +164,6 @@ search_snippet_limit = 120       # 命中片段长度
 search_include_diary = true      # 是否同时检索章节/日记
 search_trigger_words = "我说过,我提过,是不是说过,之前说过"   # 提示词里的触发语（供模型参考，中文/英文逗号分隔）
 
-# 语义检索（basic-memory 旁挂，只给浏览页用；默认关闭，平时不常驻任何进程）
-semantic_enabled = false            # 开启后浏览页出现「语义」检索入口
-semantic_cli = ""                   # 留空自动找 PATH 里的 basic-memory / bm
-semantic_vault = ""                 # 留空用 basic-memory 默认项目路径
-semantic_project = ""               # 留空用 basic-memory 默认项目
-semantic_mode = "hybrid"            # hybrid=关键词+向量，vector=纯向量，keyword=纯关键词
-semantic_timeout = 45.0             # 单次检索超时（秒）
-semantic_sync_timeout = 900.0       # 导出并重建索引的超时（秒）
-semantic_page_size = 20             # 返回条数
-semantic_snippet_limit = 160        # 命中片段长度
 
 # 猫娘日记（任务3）：猫娘自己写的日记，单独存放、仅增加不覆盖，绝不修改自动日记
 cat_diary_enabled = true
@@ -218,6 +207,8 @@ spirit_auto_reply = false
 # 叙白 / 猫娘档位：1=叙白模式（最省，口令全归叙白，猫娘只留写日记/封胶囊）；
 # 2=混合（默认，口令直出+猫娘也能调工具）；3=猫娘模式（叙白隐身，全靠猫娘调工具）
 spirit_tier = 2
+# 「女儿」小实验总开关：关闭后不监听启动/退出词、不读写 daughter/ 下的文件、不调模型
+daughter_enabled = false
 
 # 需要脱敏的字符串：出现在对话里时会被替换成 ＊＊＊
 redact = []

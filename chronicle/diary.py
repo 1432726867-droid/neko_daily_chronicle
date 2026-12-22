@@ -779,14 +779,14 @@ def build_material_block(
     return "\n".join(lines)
 
 
-def build_outline_task(*, segments: int = 3) -> str:
+def build_outline_task(*, segments: int = 3, total_chars: int = 0) -> str:
     """第一刀：只要时间线骨架，输出短，几乎不花 completion token。
 
     要求每行写明**时间范围**且 N 段首尾相接、互不重叠——分段写时模型只能靠这份
     时间线划分「哪段写什么」，时间线一重叠，后一段就会把前一段的事再讲一遍。
     """
 
-    return (
+    task = (
         f"先不要写日记。请把素材里这一天按时间顺序切成 {segments} 段，"
         "每段只说清「什么时候到什么时候、和谁、发生了什么、结果如何」，"
         "每行不超过 40 字，以「1. 」「2. 」开头，严格只输出这 "
@@ -794,6 +794,9 @@ def build_outline_task(*, segments: int = 3) -> str:
         "每行开头必须带时间范围（如「13:20-18:40」），各段时间范围首尾相接、"
         "不重叠，合起来覆盖一整天。不要抒情，不要写心情。"
     )
+    if total_chars:
+        task += f"整篇日记正文合计不超过 {total_chars} 字，分段时按这个总量分配篇幅。"
+    return task
 
 
 _NUMBERED_LINE_RE = re.compile(r"^\s*(?:第\s*)?(?:\d+|[一二三四五六七八九十])\s*[\.、．)）:：]\s*(.+)$")
@@ -833,6 +836,7 @@ def build_segment_task(
     outline_line: str,
     *,
     chars: int = 220,
+    total_chars: int = 0,
     outline_lines: Sequence[str] = (),
     previous_text: str = "",
 ) -> str:
@@ -840,17 +844,23 @@ def build_segment_task(
 
     - ``outline_lines``：全部 N 行时间线，给模型看清边界，只写自己这段；
     - ``previous_text``：前面已经写好的段落，明确告诉它这些情节**不要再写**；
-    - 两者都只拼在任务尾巴里（素材前缀在它们之前、逐字节不变），不吃前缀缓存。
+    - ``total_chars``：全篇正文合计上限（默认取 diary_word_limit，400 字）；
+    - 以上都只拼在任务尾巴里（素材前缀在它们之前、逐字节不变），不吃前缀缓存。
     """
 
     hint = (outline_line or "").strip()
     timeline = [line.strip() for line in outline_lines if str(line or "").strip()]
     lines = [
         f"只写日记的第 {index}/{total} 段，不要写开头寒暄、不要写心情或关键词行、不要写结尾总结。",
-        f"约 {chars} 字，用素材里的细节（动作、物件、原话片段）。",
+        f"这一段严格控制在 {chars} 字左右（含标点，宁可少写不要超）。",
+        "用素材里的细节（动作、物件、原话片段），但不要整句照抄对话原话。",
         "只写你这一段所对应时间范围内的事：前文已经写过的情节不要复述、不要换个说法重写，"
         "后面时间段的事也不要提前写。",
     ]
+    if total_chars:
+        lines.append(
+            f"全篇日记正文合计不超过 {total_chars} 字；每段都按分配到的字数写，超过总量就是不合格。"
+        )
     if timeline:
         lines.append("当天时间线（只作分界参考，你只负责第 %d 段）：" % index)
         lines.extend(timeline)
@@ -988,6 +998,25 @@ def diary_engine_choice(config: Any, *, llm_available: bool) -> str:
     return "llm" if llm_available else "local"
 
 
+def clamp_diary_body(body: str, limit: int) -> str:
+    """正文硬上限：模型写超了就在最近的句末处截断，保证不超过 ``limit`` 字。"""
+
+    text = str(body or "").strip()
+    cap = max(1, int(limit or 400))
+    if len(text) <= cap:
+        return text
+    cut = text[:cap]
+    floor = max(cap // 2, 1)
+    best = -1
+    for mark in "。！？!?…\n":
+        pos = cut.rfind(mark)
+        if pos >= floor and pos > best:
+            best = pos
+    if best >= floor:
+        return cut[: best + 1].rstrip()
+    return cut.rstrip("，。、；：,.;: \t\n") + "…"
+
+
 def compose_diary(
     day: str,
     turns: Sequence[Turn],
@@ -1002,6 +1031,7 @@ def compose_diary(
     engine = diary_engine_choice(config, llm_available=bool(llm_raw))
     if engine == "llm" and llm_raw:
         meta, body = parse_llm_diary(llm_raw, stats)
+        body = clamp_diary_body(body, int(getattr(config, "diary_word_limit", 400) or 400))
         markdown = render_llm_diary(day, stats, meta, body, config, model=llm_model)
         info = {
             "engine": "llm",
@@ -1040,6 +1070,7 @@ __all__ = [
     "build_transcript",
     "cat_diary_is_private",
     "cat_diary_meta",
+    "clamp_diary_body",
     "compose_diary",
     "detect_mood",
     "diary_engine_choice",

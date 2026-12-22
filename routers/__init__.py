@@ -12,6 +12,7 @@ from .cat_diary import CatDiaryRouter
 from .catalog import CatalogRouter
 from .chronicle import ChronicleRouter
 from .config import ConfigRouter
+from .daughter import DaughterRouter
 from .images import ImagesRouter
 from .memories import MemoriesRouter
 from .screening import ScreeningRouter
@@ -24,6 +25,7 @@ __all__ = [
     "CatDiaryRouter",
     "ChronicleRouter",
     "ConfigRouter",
+    "DaughterRouter",
     "ImagesRouter",
     "MemoriesRouter",
     "ScreeningRouter",

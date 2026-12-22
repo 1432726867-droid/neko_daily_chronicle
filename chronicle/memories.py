@@ -598,7 +598,7 @@ def _aliases_from(memo: str, card: Mapping[str, Any]) -> list[str]:
 
 
 def note_markdown(card: Mapping[str, Any]) -> str:
-    """卡片 → 知识库笔记正文（frontmatter 由 semantic 模块统一加）。"""
+    """卡片 → 笔记正文（Markdown）。"""
 
     lines = [f"## {card['title']}"]
     when = " · ".join(item for item in (card.get("date", ""), card.get("time_text", "")) if item)

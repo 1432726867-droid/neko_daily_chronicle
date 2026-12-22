@@ -1454,6 +1454,7 @@ class PluginSmokeTests(unittest.TestCase):
         self.assertEqual(stop.value["status"], "stopped")
 
     def test_screening_flow_and_auto_pause(self):
+        self.config_payload["chronicle"]["screening_enabled"] = True
         self._boot()
         texts = [
             ("第一句话", "主人"),
@@ -1614,6 +1615,7 @@ class PluginSmokeTests(unittest.TestCase):
         self.assertIn("今天好累", history[-1]["text"])
 
     def test_screening_review_and_scene_cover(self):
+        self.config_payload["chronicle"]["screening_enabled"] = True
         self._boot()
         for text, sender in (
             ("第一句话", "主人"),
@@ -1737,19 +1739,33 @@ class PluginSmokeTests(unittest.TestCase):
         self.assertEqual(result["tasks"]["title"], "ok")
         self.assertEqual(result["tasks"]["memo"], "ok")
         self.assertEqual(result["tasks"]["diary"], "ok")
-        # 所有调用共用同一份素材（逐字节相同），素材已落盘
         material_path = self.data_root / "material" / f"{day}.txt"
         self.assertTrue(material_path.is_file(), "素材包应落盘复用")
         material_text = material_path.read_text(encoding="utf-8")
-        for prompt, _ in seen:
+        # 备忘录整理/标题/记忆卡共用落盘的原话素材；日记路线（默认备忘录）改用
+        # 统计+当天备忘录的素材，骨架与各分段之间仍逐字节共用同一前缀
+        for prompt, _ in seen[:3]:
             self.assertTrue(
                 prompt.startswith(material_text), "素材前缀被改动，缓存会全部失效"
             )
-        # 日记已写，且调用顺序是 标题 → 备忘录 → 卡片 → 骨架 → 分段
+        self.assertIn("【素材包 v2·备忘录】", seen[3][0])
+        self.assertNotIn("【当天对话原话", seen[3][0])
+        heads = [p for p, _ in seen[3:]]
+        common = ""
+        for i, ch in enumerate(heads[0]):
+            if all(len(h) > i and h[i] == ch for h in heads[1:]):
+                common += ch
+            else:
+                break
+        self.assertGreater(len(common), 100, "日记骨架/分段应共用同一素材前缀")
+        self.assertIn("【当天备忘录（唯一依据）】", common)
+        for prompt, _ in seen[3:]:
+            self.assertTrue(prompt.startswith(common))
+        # 日记已写，且调用顺序是 备忘录整理 → 标题 → 卡片 → 骨架 → 分段
         self.assertTrue(self.plugin.store.has_diary(day))
-        self.assertEqual(len(seen), 7)  # 标题 + 备忘录 + 卡片 + 骨架 + 3 段日记
-        self.assertIn("章节标题", seen[0][0])
-        self.assertIn("任务：整理", seen[1][0])
+        self.assertEqual(len(seen), 7)  # 备忘录 + 标题 + 卡片 + 骨架 + 3 段日记
+        self.assertIn("任务：整理", seen[0][0])
+        self.assertIn("章节标题", seen[1][0])
         self.assertIn("记忆卡", seen[2][0])
         self.assertIn("先不要写日记", seen[3][0])
         # 记账文件留下了缓存命中量

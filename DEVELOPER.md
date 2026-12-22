@@ -7,7 +7,7 @@
 > 写明改了什么、为什么、影响哪些文件。别人靠这份记录才能接得上手。
 
 - 插件 ID / 目录名 / entry 包名：`neko_daily_chronicle`（三者必须一致）
-- 版本：`0.3.0`（改功能/改接口时递增）
+- 版本：`0.3.1`（改功能/改接口时递增）
 - 宿主：N.E.K.O（Electron 外壳 + 冻结的 Python 服务 `projectneko_server.exe`）
 - 插件服务器：默认 `http://127.0.0.1:48916`
 - 运行数据目录：`<用户数据根>/plugins/neko_daily_chronicle/data/`
@@ -82,8 +82,8 @@
 
 ### 5.1 运行时入口（Agent / 插件管理器 / 浏览页可调）
 
-> **完整 id 清单以 `KNOWLEDGE.md` §5 为准**（含记忆卡 `cards_*`、放映厅 `screening_*`、语义检索
-> `semantic_*`、图集 `*_image*`、配置 `*_config`/`*_models`、审计 `tool_calls`、补录 `backfill_*`）。
+> **完整 id 清单以 `KNOWLEDGE.md` §5 为准**（含记忆卡 `cards_*`、放映厅 `screening_*`、
+> 图集 `*_image*`、配置 `*_config`/`*_models`、审计 `tool_calls`、补录 `backfill_*`）。
 > 下表只记参数较多的常用入口，新增入口时不必两处都写，改 KNOWLEDGE 那一份即可。
 
 | 入口 | 作用 | 关键参数 |
@@ -269,11 +269,12 @@ python tools/package_plugin.py    # 同步源码 → 调宿主打包 → 校验�
 
 | 日期 | 版本 | 改动摘要 | 涉及文件 |
 | --- | --- | --- | --- |
+| 2026-12-22 | 0.3.1 | **功能/调整**：①新增「女儿」小实验（`chronicle/daughter.py` + `routers/daughter.py`：启动词进入三人对话、每轮最多插一句、超时/变猫自动离场，资料卡与记忆存 `daughter/`）；②移除语义检索（删 `chronicle/semantic.py`、`semantic_*` 配置与 `system.process:spawn` 权限声明）；③日记来源说明与分段字数调整（`diary_segment_chars` 220→130）、放映厅默认关闭；④浏览页、i18n 与文档同步；⑤修复 `from_mapping` 中被误删的 23 项数值/字符串配置解析（`catalog_*`、`copy_phrase_*`、`screening_*`、`capsule_notify_hour` 等），并让放映厅相关测试显式开启开关 | `__init__.py`、`chronicle/daughter.py`、`chronicle/material.py`、`chronicle/tasks.py`、`routers/daughter.py`、`routers/__init__.py`、`plugin.toml`、`config.example.toml`、`config.schema.json`、`static/index.html`、`i18n/*.json`、`docs/*`、`tests/test_daughter.py` |
 | 2026-11-08 | 0.3.0 | **完善发布合规**：`plugin.toml` 新增顶层 `[permissions.require]` / `[permissions.ask]`，声明 `system.fs:read`、`system.fs:write`、`system.env:read`、`plugin_sdk.main_agent.messages:push`、`system.process:spawn`、`system.network:connect` 并逐条写 reason，消除官方检查的 permissions warning；`KNOWLEDGE.md` 新增 §12 发布指南（版本号一致性、CI 专用 Ruff 参数、字面量 `seconds`、`id-token`/`attestations` 权限、缓存目录导致打包哈希校验失败、标签重指与本地复现方法） | `plugin.toml`、`KNOWLEDGE.md`、`DEVELOPER.md` |
 | 2026-11-08 | 0.3.0 | **修复发布检查**：`backfill_tick` 的 `@timer_interval(seconds=BACKFILL_TICK_SECONDS)` 用常量传值，`neko-plugin check --release` 要求字面量 `seconds > 0`，CI 因此报 `must declare seconds > 0`；改为字面量 `300` 并删除常量 | `__init__.py` |
 | 2026-11-08 | 0.3.0 | **修复 CI**：`release.yml` / `verify.yml` 调用官方市场 reusable workflow 时缺少 `id-token: write` 与 `attestations: write`，GitHub 在启动阶段直接 `startup_failure`（0 个 job），验签/发布任务无法执行；按官方 `templates/generator.py` 当前模板补齐权限 | `.github/workflows/release.yml`、`.github/workflows/verify.yml` |
-| 2026-11-08 | 0.3.0 | **发布 stable**：版本号 `0.2.0` → `0.3.0`，把 0.2.0 以来累积的改动（拾光对话目录、语义检索、记忆卡与时间胶囊、放映厅、叙白分层与低功耗轮询、Tk 窗口宿主等）正式收口为稳定版；本次只改版本号与文档，运行逻辑无改动 | `plugin.toml`、`pyproject.toml`、`DEVELOPER.md`、`README.md` |
-| 2026-12-19 | 0.2.0 | **文案/清理**：①插件描述改为「赋予猫娘一只记录精灵……」；②`docs/quickstart.md` 按现有功能重写（浏览页 9 个页签、叙白三档与 L0 口令、照片/记忆卡、放映厅、拾光、时间胶囊、语义检索、后台任务与落盘目录）；③清掉 `voice.shy_line` 的重复定义、`memo_task` 的空参数、`build_material_block` / 爱妻日记里未使用的变量、未用导入；④`parse_love_diary_request` 改用正则剥「的/看看/念念/给我」尾巴（`strip` 多字符集合语义不清）；⑤`role` 推断的 `zip` 加 `strict=True`；⑥KNOWLEDGE/AGENTS 的规模数字与入口表同步（补 `catalog_open`、删已移除的 `get_turn`） | `plugin.toml`、`docs/quickstart.md`、`KNOWLEDGE.md`、`AGENTS.md`、`DEVELOPER.md`、`__init__.py`、`chronicle/voice.py`、`chronicle/tasks.py`、`chronicle/diary.py`、`chronicle/harvest.py`、`tests/test_memo_sections.py` |
+| 2026-11-08 | 0.3.0 | **发布 stable**：版本号 `0.2.0` → `0.3.0`，把 0.2.0 以来累积的改动（拾光对话目录、记忆卡与时间胶囊、放映厅、叙白分层与低功耗轮询、Tk 窗口宿主等）正式收口为稳定版；本次只改版本号与文档，运行逻辑无改动 | `plugin.toml`、`pyproject.toml`、`DEVELOPER.md`、`README.md` |
+| 2026-12-19 | 0.2.0 | **文案/清理**：①插件描述改为「赋予猫娘一只记录精灵……」；②`docs/quickstart.md` 按现有功能重写（浏览页 9 个页签、叙白三档与 L0 口令、照片/记忆卡、放映厅、拾光、时间胶囊、后台任务与落盘目录）；③清掉 `voice.shy_line` 的重复定义、`memo_task` 的空参数、`build_material_block` / 爱妻日记里未使用的变量、未用导入；④`parse_love_diary_request` 改用正则剥「的/看看/念念/给我」尾巴（`strip` 多字符集合语义不清）；⑤`role` 推断的 `zip` 加 `strict=True`；⑥KNOWLEDGE/AGENTS 的规模数字与入口表同步（补 `catalog_open`、删已移除的 `get_turn`） | `plugin.toml`、`docs/quickstart.md`、`KNOWLEDGE.md`、`AGENTS.md`、`DEVELOPER.md`、`__init__.py`、`chronicle/voice.py`、`chronicle/tasks.py`、`chronicle/diary.py`、`chronicle/harvest.py`、`tests/test_memo_sections.py` |
 | 2026-12-18 | 0.2.0 | **功能**：①`chronicle` 工具描述三档（配置 `tool_description_tier`=1/2/3，默认 2；1 身份原文、2 +人设小抄与记忆句、3 +完整「调皮但可靠」人设与调用规则）；②叙白台词以 `（动作）台词` 写入当天 raw（`role=spirit`、`speaker=叙白`、`source=spirit`，不改旧记录），章节/日记/序号自然纳入；推给猫娘格式 `叙白（动作）台词`；③开场动作池 `voice.OPENERS`（≤10 汉字，按 exact/fuzzy/card/love_diary/diary_write/capsule/wake/empty/nudge 随机），避开最近用过与猫娘最近发言的括号动作；④L1 先调用判重：猫娘本轮先 `chronicle` 拿到同一条/同一张卡/同一天日记（180s 内）或她已说出原文，则叙白 L0 不再开口 | `__init__.py`、`chronicle/models.py`、`chronicle/voice.py`、`chronicle/config.py`、`config.schema.json`、`plugin.toml`、`config.example.toml`、`KNOWLEDGE.md`、`tests/test_xubai_l0.py`、`tests/test_entry_smoke.py` |
 | 2026-12-17 | 0.2.0 | **功能**：①叙白统一口吻「叙白开口道：」取代 `【叙白】`；精确条改为「{说话人}那天说过：「原文」」，模糊回忆改为「翻到啦——…说过」，心情调侃 `voice.tease_line` 统一最多一句；②新增配置 `spirit_auto_reply`（默认 false）：开启后叙白耳语用 `respond` 让猫娘主动接话；③叙白写日记 `_handle_spirit_diary_write`（叫叙白「记一下」→ 写进当天猫娘日记，条目带 `author=spirit/author_name`，Markdown 显示「✍ 叙白代笔」）；④插件描述更新为店主指定文案（小精灵设定/往事/代笔说明），保留完整动作清单；⑤低功耗三档：醒着 1s、打盹 3s（>5 分钟无对话）、睡觉 5s（变猫或 >30 分钟无对话），新消息/叫叙白立刻唤醒 | `__init__.py`、`chronicle/voice.py`、`chronicle/config.py`、`chronicle/store.py`、`config.schema.json`、`plugin.toml`、`config.example.toml`、`KNOWLEDGE.md`、`tests/test_xubai_l0.py`、`tests/test_entry_smoke.py` |
 | 2026-12-17 | 0.2.0 | **功能**：①点名调用支持省略「第」——句中提到精灵名（`spirit_name`，可改）+ 条数（日期可省）即走精确引用，如「叙白12月14号115条」；②日期缺省补全：缺年→今年、缺月→本月（「14号」）、缺日→当日（「12月」），`_normalize_day_text`/`_reference_day` 同步支持；③浏览页时间胶囊解锁日期改为年/月/日三框，年份输满 4 位自动跳月份、月份输满 2 位跳日 | `__init__.py`、`static/index.html`、`tests/test_xubai_l0.py`、`KNOWLEDGE.md` |

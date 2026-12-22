@@ -246,6 +246,11 @@
   .config-field textarea { min-height: 54px; resize: vertical; }
   .config-field .check { display: flex; align-items: center; gap: 8px; font-size: 13px; }
   .config-field .check input { width: auto; }
+  .daughter-status-line { font-size: 13px; margin-bottom: 4px; }
+  .daughter-status-line b { color: var(--accent); }
+  .daughter-words { display: flex; gap: 8px; flex-wrap: wrap; }
+  .daughter-words input { flex: 1 1 120px; }
+  .daughter-save-msg { font-size: 12px; color: var(--muted); margin-right: auto; align-self: center; }
   .fetch-drop {
     margin: 0 0 10px; border: 1px solid var(--line-soft); border-radius: 10px;
     max-height: 160px; overflow: auto; background: #fff8fa;
@@ -572,18 +577,16 @@
   <div class="sub">主人~让猫娘看看今天都记下了什么吧~喵呜~（点任意一行对话，即可让猫娘念给你听）</div>
   <div class="bar">
     <button class="primary" id="btn-harvest">🔄 立即补录</button>
-    <button id="btn-today">📖 生成今天章节</button>
+    <button id="btn-tidy-selected">📝 整理备忘录（选中日期）</button>
     <button id="btn-diary">📔 生成日记</button>
-    <button id="btn-day">✨ 生成所选日期</button>
+    <button id="btn-cards-selected">📇 生成记忆卡（选中日期）</button>
     <input id="search" placeholder="搜索对话原文，例如：油菜花" style="min-width:240px" />
     <button id="btn-search">🔍 搜索</button>
-    <label id="semantic-toggle" class="hint" hidden title="按意思找，不要求出现原字">
-      <input type="checkbox" id="search-semantic" /> 🧠 语义
-    </label>
     <button id="btn-models">⚙️ 模型配置</button>
     <button id="btn-config">🛠️ 插件配置</button>
     <button id="btn-gallery">🖼️ 相册合集</button>
     <button id="btn-toolcalls">🧚 叙白</button>
+    <button id="btn-daughter" hidden>👧 女儿</button>
     <span id="status"></span>
   </div>
 </header>
@@ -652,6 +655,64 @@
     </div>
     <div class="modal-sub" id="toolcalls-sub">叙白每次帮猫娘做事都记在这里：动作、参数摘要、结果摘要（是否命中/条数/口播预览）、是否成功和耗时。日记等正文不记录。</div>
     <div class="toolcalls-list" id="toolcalls-list"></div>
+  </div>
+</div>
+
+<div id="daughter-overlay" class="overlay" hidden>
+  <div class="modal config-modal">
+    <div class="modal-head">
+      <div class="modal-title">👧 女儿 · 小实验</div>
+      <div class="modal-actions">
+        <button id="btn-daughter-exit">让她先离场</button>
+        <button id="btn-daughter-close">关闭</button>
+      </div>
+    </div>
+    <div class="modal-sub">这里改的是人设卡与记忆，保存在数据目录的 daughter 文件夹里；保存后下一句立刻生效。总开关在「插件配置」里。</div>
+    <div class="daughter-status-line" id="daughter-status"></div>
+    <div class="config-field">
+      <label for="d-name">名字</label>
+      <input id="d-name" placeholder="例如：小满" />
+    </div>
+    <div class="config-field">
+      <label for="d-persona">人设</label>
+      <textarea id="d-persona" style="min-height:130px" placeholder="她的性格、身份、怎么称呼你和猫娘……"></textarea>
+      <div class="desc">可以用 {name}、{master}、{catgirl} 占位，运行时自动换成名字和配置里的称呼。</div>
+    </div>
+    <div class="config-field">
+      <label>启动词（句中完整出现即触发进入运行态，最多 3 个）</label>
+      <div class="daughter-words">
+        <input id="d-start0" placeholder="第1个" /><input id="d-start1" placeholder="第2个" /><input id="d-start2" placeholder="第3个" />
+      </div>
+    </div>
+    <div class="config-field">
+      <label>退出词（句中完整出现即说一句离场的话，最多 3 个）</label>
+      <div class="daughter-words">
+        <input id="d-exit0" placeholder="第1个" /><input id="d-exit1" placeholder="第2个" /><input id="d-exit2" placeholder="第3个" />
+      </div>
+    </div>
+    <div class="config-field">
+      <label for="d-leave-fallback">模型不可用时的离场兜底话</label>
+      <input id="d-leave-fallback" />
+    </div>
+    <div class="config-field">
+      <label for="d-memory">记忆（一行一条，# 开头的行是注释；生成时会带最近 12 条）</label>
+      <textarea id="d-memory" style="min-height:110px" placeholder="例如：爸爸最近在学 ESP32"></textarea>
+    </div>
+    <div class="daughter-words">
+      <div class="config-field" style="flex:1 1 160px">
+        <label for="d-max-chars">单句字数上限</label>
+        <input id="d-max-chars" type="number" min="10" max="200" />
+      </div>
+      <div class="config-field" style="flex:1 1 160px">
+        <label for="d-recent-turns">带给模型的最近对话条数</label>
+        <input id="d-recent-turns" type="number" min="0" max="30" />
+      </div>
+    </div>
+    <div class="modal-foot">
+      <span class="daughter-save-msg" id="daughter-save-msg"></span>
+      <button id="btn-daughter-cancel">取消</button>
+      <button id="btn-daughter-save" class="primary">保存</button>
+    </div>
   </div>
 </div>
 
@@ -761,9 +822,9 @@
       <div class="tab active" data-tab="chat">💬 对话记录</div>
       <div class="tab" data-tab="screening">🎬 放映厅</div>
       <div class="tab" data-tab="chapter">📖 章节</div>
+      <div class="tab" data-tab="memo">📝 备忘录</div>
       <div class="tab" data-tab="diary">📔 日记</div>
       <div class="tab" data-tab="diaries">🐱 猫娘日记</div>
-      <div class="tab" data-tab="memo">📝 备忘录</div>
       <div class="tab" data-tab="cards">📇 记忆卡</div>
       <div class="tab" data-tab="memories">⭐ 回忆录</div>
       <div class="tab" data-tab="capsule">💌 时间胶囊</div>
@@ -951,11 +1012,6 @@
       </div>
     </div>
     <div id="view-search" hidden>
-      <div class="bar" id="semantic-bar" hidden style="margin:0 0 8px">
-        <span class="muted" id="semantic-meta"></span>
-        <button id="btn-semantic-sync">🔄 同步索引</button>
-        <span class="hint">导出章节/日记/备忘录到 basic-memory（私密条目不导出）并重建索引；只在你点的时候才跑，平时不常驻。</span>
-      </div>
       <ul class="results" id="results"></ul>
     </div>
     <div id="view-memories" hidden>
@@ -993,7 +1049,6 @@ const PAGE = 200;
 const state = {
   days: [], selected: "", rows: [], total: 0, tab: "chat", memories: new Set(), copy: null,
   chapterImages: [], imageTarget: "", chapterImageDay: "", memoTidiedAt: "",
-  semantic: null, semanticTimer: null,
   menuTarget: null, photoItem: null,
   // 记忆卡：全量只拉一次，搜索/筛选都在内存里做
   cards: {
@@ -1156,10 +1211,16 @@ async function loadDashboard() {
     applyMemories(data.memories);
     applyLlmStatus(data.status);
     if (data.status && data.status.spirit_name) applySpiritName(data.status.spirit_name);
+    applyDaughterEnabled(Boolean(data.status && data.status.daughter_enabled === true));
     return;
   }
   // 聚合入口不可用（插件还没重启）时退回原来的三次请求，页面照样能用
-  await Promise.all([loadDays(), loadMemories(), loadLlmStatus()]);
+  await Promise.all([
+    loadDays(),
+    loadMemories(),
+    loadLlmStatus(),
+    callEntry("daughter_page", {}).then((d) => applyDaughterEnabled(Boolean(d && d.enabled))).catch(() => {}),
+  ]);
 }
 
 function renderDays() {
@@ -1837,7 +1898,7 @@ async function loadDiary() {
   const data = await guard("读取日记", () => callEntry("read_diary", { date: state.selected }));
   if (!data) return;
   $("diary").value = data.exists ? data.markdown : "";
-  if (!data.exists) $("diary").placeholder = "这一天还没有日记，点「生成所选日期」后即可编辑。";
+  if (!data.exists) $("diary").placeholder = "这一天还没有日记，点顶部「生成日记」后即可编辑。";
 }
 
 // ── 备忘录（每日备忘录 + 章节标题）─────────────────────────────
@@ -1922,7 +1983,7 @@ function applyLlmStatus(data) {
   // 关闭放映厅时连入口也藏起来：页面首屏不出现任何放映相关控件。
   const screeningTab = document.querySelector('.tab[data-tab="screening"]');
   if (screeningTab) {
-    const enabled = data.screening_enabled !== false;
+    const enabled = data.screening_enabled === true;
     screeningTab.hidden = !enabled;
     if (!enabled && state.tab === "screening") openTab("chat");
   }
@@ -2325,6 +2386,92 @@ async function loadToolCalls() {
       + (resultText ? '<span class="toolcall-result">结果：' + escapeHtml(resultText) + "</span>" : "")
       + "</div>";
   }).join("");
+}
+
+// ── 女儿小实验：叙白旁边的入口（功能关闭时隐藏按钮） ──
+function applyDaughterEnabled(enabled) {
+  const btn = $("btn-daughter");
+  if (btn) btn.hidden = !enabled;
+}
+
+function daughterFmtTime(ts) {
+  if (!ts) return "";
+  try {
+    return new Date(ts * 1000).toLocaleString();
+  } catch (error) {
+    return "";
+  }
+}
+
+function fillDaughterPage(data) {
+  const card = (data && data.card) || {};
+  const st = (data && data.state) || {};
+  $("d-name").value = card.name || "";
+  $("d-persona").value = card.persona || "";
+  ["0", "1", "2"].forEach((i) => {
+    $("d-start" + i).value = ((card.start_words || [])[i]) || "";
+    $("d-exit" + i).value = ((card.exit_words || [])[i]) || "";
+  });
+  $("d-leave-fallback").value = card.leave_fallback || "";
+  $("d-max-chars").value = card.max_chars || 60;
+  $("d-recent-turns").value = card.recent_turns === undefined ? 8 : card.recent_turns;
+  $("d-memory").value = (data && data.memory_text) || "";
+  const status = $("daughter-status");
+  if (status) {
+    if (st.active) {
+      status.innerHTML = "当前状态：<b>在运行</b>（" + escapeHtml(daughterFmtTime(st.since)) + " 开始"
+        + (st.last_spoke_ts ? "，上次开口 " + escapeHtml(daughterFmtTime(st.last_spoke_ts)) : "") + "）";
+    } else {
+      status.innerHTML = "当前状态：<b>静默</b>（说启动词后进入运行态，下一轮对话开始找机会插话）";
+    }
+  }
+}
+
+async function loadDaughterPage() {
+  $("daughter-overlay").hidden = false;
+  $("daughter-save-msg").textContent = "";
+  $("daughter-status").textContent = "正在读取…";
+  const data = await guard("读取女儿页面", async () => {
+    const payload = await callEntry("daughter_page", {});
+    if (!payload.enabled) throw new Error("女儿小实验已在插件配置里关闭");
+    return payload;
+  });
+  if (!data) { $("daughter-status").textContent = ""; return; }
+  fillDaughterPage(data);
+}
+
+function readDaughterForm() {
+  const words = (prefix) => ["0", "1", "2"]
+    .map((i) => $("d-" + prefix + i).value.trim())
+    .filter(Boolean);
+  return {
+    name: $("d-name").value.trim(),
+    persona: $("d-persona").value.trim(),
+    start_words: words("start"),
+    exit_words: words("exit"),
+    leave_fallback: $("d-leave-fallback").value.trim(),
+    max_chars: parseInt($("d-max-chars").value, 10) || 60,
+    recent_turns: Math.max(0, parseInt($("d-recent-turns").value, 10) || 0),
+    memory_text: $("d-memory").value,
+  };
+}
+
+async function saveDaughterPage() {
+  const payload = readDaughterForm();
+  if (!payload.name) { $("daughter-save-msg").textContent = "名字不能为空"; return; }
+  $("daughter-save-msg").textContent = "正在保存…";
+  const data = await guard("保存女儿资料", () => callEntry("daughter_save", payload));
+  if (!data) { $("daughter-save-msg").textContent = "保存失败"; return; }
+  fillDaughterPage(data);
+  $("daughter-save-msg").textContent = "已保存，下一句生效";
+}
+
+async function daughterForceExit() {
+  $("daughter-save-msg").textContent = "正在让她离场…";
+  const data = await guard("让女儿离场", () => callEntry("daughter_exit", {}));
+  if (!data) { $("daughter-save-msg").textContent = ""; return; }
+  fillDaughterPage(data);
+  $("daughter-save-msg").textContent = "已让她离场（静默）";
 }
 
 // 某一章的图片弹窗：既能看这一章的全部照片，也能继续上传
@@ -2849,8 +2996,6 @@ function openTab(tab) {
 async function doSearch() {
   const query = $("search").value.trim();
   if (!query) return;
-  // 勾了「语义」才走 basic-memory；没勾还是原来的关键词检索（快、不依赖外部命令）
-  if ($("search-semantic").checked) { await semanticSearch(query); return; }
   const data = await guard("搜索「" + query + "」", () =>
     // days: 0 = 用插件配置的检索窗口（默认扫全部已有记录）；写死 14 天会让旧事一件也搜不到
     callEntry("search_chat", { query: query, limit: 50, days: 0 })
@@ -2879,98 +3024,6 @@ async function doSearch() {
         const row = document.querySelectorAll("#rows tr")[hit.index - 1];
         if (row) { row.classList.add("hit"); row.scrollIntoView({ block: "center" }); }
       });
-    };
-    list.appendChild(item);
-  }
-}
-
-// ── 语义检索（basic-memory 旁挂；只在点搜索/同步时才起子进程）──────
-function renderSemanticMeta(status) {
-  const box = $("semantic-meta");
-  if (!box) return;
-  if (!status) { box.textContent = ""; return; }
-  const parts = [];
-  if (status.notes) parts.push("库里 " + status.notes + " 篇笔记");
-  if (!status.semantic_index_enabled) {
-    parts.push("basic-memory 还没开语义检索：bm config set semantic_search_enabled true");
-  }
-  if (status.reason === "cli_not_found") parts.push("找不到 basic-memory 命令");
-  if (status.reason === "vault_not_found") parts.push("找不到知识库目录");
-  if (status.indexing) parts.push("正在导出并重建索引…");
-  const last = status.last || {};
-  if (!status.indexing && last.finished_at) {
-    const why = last.error || (last.reindex && last.reindex.detail) || (last.reindex && last.reindex.reason) || "";
-    parts.push("上次同步 " + last.finished_at + (last.ok ? "" : "（失败：" + why + "）"));
-  }
-  box.textContent = parts.join(" · ");
-}
-
-function stopSemanticWatch() {
-  if (state.semanticTimer) { clearInterval(state.semanticTimer); state.semanticTimer = null; }
-}
-
-function watchSemantic() {
-  stopSemanticWatch();
-  state.semanticTimer = setInterval(async () => {
-    let status = null;
-    try { status = await callEntry("semantic_status", {}); } catch (error) { return; }
-    if (!status) return;
-    state.semantic = status;
-    renderSemanticMeta(status);
-    if (!status.indexing) stopSemanticWatch();
-  }, 3000);
-}
-
-async function refreshSemantic() {
-  let status = null;
-  try { status = await callEntry("semantic_status", {}); } catch (error) { return null; }
-  if (!status) return null;
-  state.semantic = status;
-  const usable = status.enabled && status.available;
-  // 没开就整块藏起来：不占位置、也不让人以为能点
-  $("semantic-toggle").hidden = !usable;
-  $("semantic-bar").hidden = !status.enabled;
-  if (!usable) $("search-semantic").checked = false;
-  renderSemanticMeta(status);
-  if (status.indexing) watchSemantic();
-  return status;
-}
-
-async function semanticSearch(query) {
-  const data = await guard("语义检索「" + query + "」", () =>
-    callEntry("semantic_search", { query: query, limit: 0 })
-  );
-  if (!data) return;
-  openTab("search");
-  const list = $("results");
-  list.innerHTML = "";
-  if (!data.available) {
-    list.innerHTML = '<li class="muted">语义检索用不了（' + escapeHtml(data.reason || "未知原因") +
-      "），先确认 basic-memory 装好、配置里的路径对。</li>";
-    return;
-  }
-  if (!data.ok) {
-    list.innerHTML = '<li class="muted">这次没查成（' + escapeHtml(data.reason || "error") + "）" +
-      (data.detail ? "：" + escapeHtml(data.detail) : "") + "</li>";
-    return;
-  }
-  if (!data.count) {
-    list.innerHTML = '<li class="muted">按意思也没找到「' + escapeHtml(query) + "」，试试点「同步索引」。</li>";
-    return;
-  }
-  const tabs = { chapter: "chapter", diary: "diary", memo: "memo", cat_diary: "diaries" };
-  for (const hit of data.results) {
-    const item = document.createElement("li");
-    item.innerHTML =
-      '<span class="tag">' + escapeHtml(hit.kind_label || "章节") + "</span>" +
-      escapeHtml(hit.date) + "　" + escapeHtml(hit.title || "") +
-      "<br>" + escapeHtml(hit.snippet || "");
-    item.onclick = () => {
-      state.selected = hit.date;
-      renderDays();
-      const tab = tabs[hit.kind] || "chapter";
-      openTab(tab);
-      if (tab === "chat") { state.rows = []; loadChat(true); }
     };
     list.appendChild(item);
   }
@@ -3246,27 +3299,151 @@ if (SCREENING_CHANNEL) {
 }
 
 $("btn-harvest").onclick = async () => { await guard("补录", () => callEntry("harvest_now", {})); await refreshAfter(false); await loadMemories(); };
-$("btn-today").onclick = async () => { await guard("生成今天的章节", () => callEntry("build_today", { with_diary: false })); await loadDays(); openTab(state.tab); };
+$("btn-tidy-selected").onclick = async () => {
+  if (!state.selected) {
+    say("请先在左侧选中一个日期，再点“整理备忘录”", true);
+    return;
+  }
+  const button = $("btn-tidy-selected");
+  button.disabled = true;
+  const label = button.textContent;
+  button.textContent = "整理中…";
+  try {
+    const memoState = await callEntry("memo_state", { date: state.selected });
+    if (!memoState) return;
+    if (!(memoState.memo || "").trim()) {
+      say(state.selected + " 还没有备忘录，无法整理", true);
+      return;
+    }
+    if (memoState.tidied_at) {
+      const again = await confirmDialog(
+        "这一天已经整理过",
+        state.selected + " 的备忘录已在 " + memoState.tidied_at +
+          " 整理过，再次整理会重新调用模型并覆盖当前内容。确定继续吗？",
+        "再次整理"
+      );
+      if (!again) return;
+    }
+    button.textContent = "整理中…";
+    const data = await guard("整理备忘录", () => callEntry("tidy_memo", { date: state.selected }));
+    if (data) {
+      const retried = (data.attempts || 0) > 1 ? "（第 " + data.attempts + " 次尝试成功）" : "";
+      say("备忘录已整理：" + data.before_chars + " → " + data.after_chars + " 字" + retried);
+      if (state.tab === "memo") await loadMemo();
+    }
+  } finally {
+    button.disabled = false;
+    button.textContent = label;
+  }
+};
 $("btn-diary").onclick = async () => {
-  if (!state.selected) return;
-  const data = await guard("立即生成日记", () => callEntry("generate_diary", { date: state.selected }));
-  if (data && data.diary) {
-    const skipped = data.diary.skipped;
-    const reason = data.diary.reason || data.diary.detail || "";
-    if (skipped === "no_model" || reason) {
-      say("日记未生成：" + (reason || "模型不可用，请先检查模型配置"), true);
-    } else if ((data.diary.chars || 0) > 0) {
-      say("日记已生成（" + data.diary.chars + " 字）");
+  if (!state.selected) {
+    say("请先在左侧选中一个日期，再点“生成日记”", true);
+    return;
+  }
+  const day = state.selected;
+  const button = $("btn-diary");
+  const label = button.textContent;
+  button.disabled = true;
+  button.textContent = "生成中…";
+  try {
+    const current = await callEntry("read_diary", { date: day });
+    if (current && current.exists) {
+      const again = await confirmDialog(
+        "这一天已有日记",
+        day + " 已经有日记，重新生成会调用模型并覆盖现有内容。确定继续吗？",
+        "重新生成"
+      );
+      if (!again) return;
+    }
+    const data = await guard("立即生成日记", () => callEntry("generate_diary", { date: day }));
+    if (data && data.diary) {
+      const skipped = data.diary.skipped;
+      const reason = data.diary.reason || data.diary.detail || "";
+      if (skipped === "no_model" || reason) {
+        say("日记未生成：" + (reason || "模型不可用，请先检查模型配置"), true);
+      } else if ((data.diary.chars || 0) > 0) {
+        say("日记已生成（" + data.diary.chars + " 字）");
+      }
+    }
+    await loadDays();
+    if (state.tab === "diary") loadDiary();
+    if (state.tab === "diaries") loadDiaries();
+  } finally {
+    button.disabled = false;
+    button.textContent = label;
+  }
+};
+$("btn-cards-selected").onclick = async () => {
+  if (!state.selected) {
+    say("请先在左侧选中一个日期，再点“生成记忆卡”", true);
+    return;
+  }
+  const day = state.selected;
+  const button = $("btn-cards-selected");
+  const label = button.textContent;
+  button.disabled = true;
+  button.textContent = "检查中…";
+  let timer = null;
+  try {
+    // 防呆：这一天已有记忆卡就先问一句
+    const listing = await guard("查看记忆卡", () => callEntry("cards_list", { limit: 1000 }));
+    if (!listing) return;
+    const owned = (listing.cards || []).filter((card) =>
+      String((card.source && card.source.day) || card.date || "") === day
+    ).length;
+    if (owned > 0) {
+      const again = await confirmDialog(
+        "这一天已有记忆卡",
+        day + " 已经有 " + owned + " 张记忆卡，继续生成会再调用模型补充新卡。确定继续吗？",
+        "继续生成"
+      );
+      if (!again) return;
+    }
+    button.textContent = "启动中…";
+    const data = await guard("生成记忆卡", () =>
+      callEntry("cards_generate", { days: [day], limit: 1, force: false })
+    );
+    if (!data) return;
+    if (!data.started) {
+      const reason = data.reason || "";
+      if (reason === "already_running") say("已经有一轮记忆卡在生成，等它跑完再试", true);
+      else if (reason === "nothing_to_do") say(day + " 还没有备忘录，无法生成记忆卡", true);
+      else say("没能开始生成记忆卡" + (reason ? "（" + reason + "）" : ""), true);
+      return;
+    }
+    say("正在为 " + day + " 生成记忆卡…");
+    button.textContent = "生成中…";
+    // 后台任务轮询状态，完成后恢复按钮并提示
+    timer = setInterval(async () => {
+      let status = null;
+      try {
+        status = await callEntry("cards_status", {});
+      } catch (error) {
+        clearInterval(timer);
+        timer = null;
+        button.disabled = false;
+        button.textContent = label;
+        say("拿不到记忆卡生成进度：" + error.message, true);
+        return;
+      }
+      if (!status || status.running) return;
+      clearInterval(timer);
+      timer = null;
+      button.disabled = false;
+      button.textContent = label;
+      const last = (status.log || []).slice(-1)[0] || {};
+      if (last.status === "ok") say(day + " 记忆卡生成完成（" + (last.count || 0) + " 张）");
+      else if (last.status === "fail") say(day + " 记忆卡生成失败：" + (last.reason || "未知原因"), true);
+      else say(day + " 记忆卡生成结束：" + (last.reason || "没有新卡"));
+      if (state.tab === "cards") await loadCards();
+    }, 2000);
+  } finally {
+    if (!timer) {
+      button.disabled = false;
+      button.textContent = label;
     }
   }
-  await loadDays();
-  if (state.tab === "diary") loadDiary();
-  if (state.tab === "diaries") loadDiaries();
-};
-$("btn-day").onclick = async () => {
-  if (!state.selected) return;
-  await guard("生成 " + state.selected, () => callEntry("build_day", { date: state.selected, force: true, with_llm: true, with_diary: false }));
-  await refreshAfter(true);
 };
 $("btn-more").onclick = () => loadChat(false);
 $("btn-save-diary").onclick = saveDiary;
@@ -3279,21 +3456,6 @@ $("btn-fetch-memo").onclick = async () => {
   await loadMemo();
 };
 $("btn-search").onclick = doSearch;
-$("btn-semantic-sync").onclick = async () => {
-  const button = $("btn-semantic-sync");
-  button.disabled = true;
-  try {
-    const data = await guard("同步语义索引", () => callEntry("semantic_sync", { full: false }));
-    if (data && data.started) {
-      $("semantic-meta").textContent = "已开始导出并重建索引，第一次要下载中文向量模型，耐心等一会儿…";
-      watchSemantic();
-    } else if (data && data.reason) {
-      renderSemanticMeta(state.semantic);
-    }
-  } finally {
-    button.disabled = false;
-  }
-};
 $("btn-reload-diaries").onclick = () => loadDiaries();
 $("btn-diary-search").onclick = searchDiaries;
 $("diary-search").addEventListener("keydown", (event) => { if (event.key === "Enter") searchDiaries(); });
@@ -3318,6 +3480,14 @@ $("btn-toolcalls").onclick = loadToolCalls;
 $("btn-toolcalls-close").onclick = () => { $("toolcalls-overlay").hidden = true; };
 $("toolcalls-overlay").onclick = (event) => {
   if (event.target === $("toolcalls-overlay")) $("toolcalls-overlay").hidden = true;
+};
+$("btn-daughter").onclick = loadDaughterPage;
+$("btn-daughter-close").onclick = () => { $("daughter-overlay").hidden = true; };
+$("btn-daughter-cancel").onclick = () => { $("daughter-overlay").hidden = true; };
+$("btn-daughter-save").onclick = saveDaughterPage;
+$("btn-daughter-exit").onclick = daughterForceExit;
+$("daughter-overlay").onclick = (event) => {
+  if (event.target === $("daughter-overlay")) $("daughter-overlay").hidden = true;
 };
 $("btn-gallery-close").onclick = () => { $("gallery-overlay").hidden = true; };
 $("btn-gallery-upload").onclick = () => {
@@ -3753,8 +3923,6 @@ $("btn-config-save").onclick = async () => {
   await loadDashboard();
   if (state.selected) { openTab("chat"); }
   else { say("还没有任何记录：先点「立即补录」，或去和猫娘说几句话。"); }
-  // 语义检索是可选功能：没开就不发请求，开了才多问一次状态
-  refreshSemantic();
 })();
 </script>
 </body>
