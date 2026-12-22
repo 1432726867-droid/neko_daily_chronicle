@@ -216,86 +216,151 @@ python tools/symbols.py <关键词>                           # 新对话里重�
 - 不要删除：`vendor/`（拾光窗口的 Tk 兜底）、`examples/`（README 引用）、`raw/` `store.db` `capsules/` `screenings/` 等用户数据。
 - 文档分工固定，别再加新文件：`README.md`（怎么用 + 实测结论）、`docs/quickstart.md`（用户入门）、`DEVELOPER.md`（架构与 CHANGELOG，只往里追加变更记录）、`KNOWLEDGE.md`（这份，给 AI 定位）。给 AI 的入口页只有这一份。
 
-## 12. 发布指南（GitHub Release / 插件市场）
+## 12. 发布指南（新窗口只说「发布」即可执行）
 
-> 2026-11-08 发布 v0.3.0 时逐条踩过，按这个顺序做能一次过。
+> 这一节是给 AI 的执行手册：在新窗口里说「发布」（可带版本号），按 §12.0 → §12.9 顺序做完，
+> 不需要再问用户任何问题。所有路径、地址、通过标准都在这里。
 
-### 12.1 改版本号（4 处必须一致）
+### 12.0 固定信息与触发规则
 
-| 文件 | 位置 |
+| 项 | 值 |
+| --- | --- |
+| 插件目录 | `d:\N.E.K.O\.neko-plugin-installations\plugins\neko_daily_chronicle` |
+| 仓库地址 | `https://github.com/1432726867-droid/neko_daily_chronicle.git`（remote `origin`，分支 `main`） |
+| 发布方式 | 推 `v*` 标签 → `.github/workflows/release.yml` 自动构建并发布 GitHub Release |
+| 产物 | `<id>.neko-plugin`、`market-evidence.json`、`<id>.market-release-check.txt` |
+| stable 判定 | `draft=false` 且 `prerelease=false` |
+
+触发规则：
+
+- 用户说「发布」但没给版本号 → 当前 patch +1（例：0.3.1 → 0.3.2）。
+- 用户给了版本号 → 直接用；`plugin.toml` 与标签必须逐字一致（`v0.3.2` ↔ `0.3.2`）。
+- 用户说「先不发布」→ 只做到 §12.2 为止，不提交、不打标签。
+
+### 12.1 版本号同步（5 处，缺一不可）
+
+| 文件 | 改什么 |
 | --- | --- |
 | `plugin.toml` | `[plugin].version` |
 | `pyproject.toml` | `[project].version` |
-| `DEVELOPER.md` | 开头「版本：」+ 变更记录追加一行 |
-| `README.md` | 「验证状态」里的当前版本与测试数量 |
+| `DEVELOPER.md` | 开头「版本：」+ 变更记录表顶部追加一行（日期/版本/摘要/涉及文件） |
+| `README.md` | 「验证状态」里的当前版本；测试数量变了也一起改 |
+| `KNOWLEDGE.md` | §4 或 §10 里的测试条数（仅当数量变化） |
 
-`plugin.version` 必须与 Git 标签**逐字一致**：标签 `v0.3.0` ↔ `version = "0.3.0"`，否则 CI 直接拒绝。
+标签与版本不一致会直接导致 CI 拒绝（`Release tag must match ...`）。
 
-### 12.2 推送前在本地跑完这三条
+### 12.2 发布前测试（硬门槛，全过才允许发布）
 
-```bash
-python tools/check_plugin.py
-python tools/check_i18n.py
-python -m unittest discover -s tests -t .
-```
+按顺序执行，**任何一项不过就停下修，不允许跳过或寄希望于 CI**：
 
-再用 CI **完全相同的参数**跑 Ruff（仓库里的 `ruff.toml` 在 CI 不生效，CI 用 `--isolated` 只开 E4/E7/E9/F/I）：
+| # | 命令 | 通过标准 |
+| --- | --- | --- |
+| 1 | `python tools/check_plugin.py` | 末尾 `0 个错误，0 个提醒` |
+| 2 | `python tools/check_i18n.py` | `zh-CN.json` / `en.json` 的 key 全部对得上 |
+| 3 | 见下方 Ruff 命令 | `All checks passed!` |
+| 4 | `python -m unittest discover -s tests -t .` | 末尾 `OK`（当前 296 条，约 7 分钟） |
+| 5 | 可选但推荐：§12.7 官方 `check --release` | `[OK] ... passed`、`tests=passed`、`payload_hash_verified=True` |
+
+Ruff 必须用 CI 的**完全相同参数**（仓库里的 `ruff.toml` 在 CI 不生效）：
 
 ```bash
 python -m ruff check --ignore-noqa --isolated --no-respect-gitignore \
   --target-version py311 --line-length 120 --select E4,E7,E9,F,I --exclude vendor .
 ```
 
-### 12.3 本地打包前必须移走缓存目录
+测试失败时的判断原则：
 
-`.codegraph/`、`window_host.log` 这类本地缓存会被宿主 `build` 打进包，`verify` 报
-`unsafe compression ratio`（HTTP 400）。它们已在 `.gitignore`，CI 从干净 checkout 构建不受影响；
-本地复现时先移出去再打包，打完放回。
+- 断言失败先看是不是**本次改动的预期行为**变了（例如默认值从开改成关），是就改测试；
+- 不是预期行为 → 是代码回归，修代码，不要改测试迁就。
 
-### 12.4 发布流程
+### 12.3 提交并推送
 
 ```bash
-git add -A && git commit -m "release: v0.3.0 stable"
+git status --short          # 确认只有本次改动
+git add -A
+git commit -m "release: v0.3.2"
 git push origin main
-git tag -a v0.3.0 -m "对话编年史 v0.3.0 stable"
-git push origin v0.3.0          # 触发 .github/workflows/release.yml
 ```
 
-`.github/workflows/release.yml` 监听 `v*` 标签，调用官方可复用工作流，产出：
-`<id>.neko-plugin`、`market-evidence.json`、`<id>.market-release-check.txt`。
-`draft=false`、`prerelease=false` 即 stable。
+GitHub 连接可能间歇失败（`Connection was reset` / `Failed to connect`）：
+**最多重试 8 次，间隔 5–20 秒**，成功判断以 `git status -sb` 不再显示 `ahead` 为准。
 
-### 12.5 四个必踩的坑
+### 12.4 打标签并触发发布
 
-1. **调用方缺少 `id-token: write` / `attestations: write`** → 工作流 `startup_failure`（0 个 job）。
-   官方模板已经要求这两项，旧脚手架生成的文件需要手动补。
-2. **Ruff 用 CI 参数检查**：`--isolated` 会忽略仓库 `ruff.toml`，本地按仓库配置跑绿了不算数。
-3. **`@timer_interval(seconds=...)` 必须是字面量且 > 0**：写常量（如 `seconds=BACKFILL_TICK_SECONDS`）
-   发布检查会报 `must declare seconds > 0`，改成 `seconds=300` 并把常量删掉。
-4. **标签已经推上去后才发现失败**：修完要 `git tag -f -a v0.3.0 ...` + `git push -f origin v0.3.0`，
-   否则 Release 仍跑旧提交；失败标签不会产生 Release，可以安全重指。
+```bash
+git tag -a v0.3.2 -m "对话编年史 v0.3.2"
+git push origin v0.3.2      # 触发 release.yml
+```
 
-### 12.6 本地复现 CI（可选，最省排查时间）
+推送后确认标签在远程：
 
-稀疏克隆官方源码，把插件挂到 `plugin/plugins/`，再用官方 CLI 跑与 CI 相同的检查：
+```bash
+git ls-remote --tags origin | grep v0.3.2
+```
+
+### 12.5 等待 CI 并验收（必须做完才算发布成功）
+
+Actions 会跑 3 条：`Verify`（main）、`Verify`（tag）、`Release`（tag），一般 10–15 分钟。
+
+验收清单：
+
+1. 三条 run 全部 `completed / success`；
+2. Release 页面 `draft=false`、`prerelease=false`；
+3. 附件 3 个：`<id>.neko-plugin`、`market-evidence.json`、`<id>.market-release-check.txt`；
+4. 安装包大小与本地一致量级（约 0.5 MB），`market-release-check.txt` 里没有 `[ERROR]`。
+
+可用 GitHub API 快速确认（无需登录）：
+
+```bash
+curl -s "https://api.github.com/repos/1432726867-droid/neko_daily_chronicle/actions/runs?per_page=3"
+curl -s "https://api.github.com/repos/1432726867-droid/neko_daily_chronicle/releases/tags/v0.3.2"
+```
+
+### 12.6 常见失败与处理
+
+| 现象 | 原因 | 处理 |
+| --- | --- | --- |
+| `startup_failure`，0 个 job | 调用方缺 `id-token: write` / `attestations: write` | 按官方模板补 `permissions` |
+| Ruff 失败 | CI 用 `--isolated`，本地按 `ruff.toml` 跑绿不算数 | 用 §12.2 的命令重跑并修 |
+| `must declare seconds > 0` | `@timer_interval(seconds=常量)` | 改成字面量（如 `seconds=300`）并删常量 |
+| `Release tag must match` | 标签与 `plugin.toml` 版本不一致 | 改版本号或重打标签 |
+| 权限 warning / error | 代码扫描到未声明的权限 | 见 §12.8 |
+| 标签已推但 CI 失败 | 工作流跑的是标签指向的旧提交 | 修完 `git tag -f -a vX.Y.Z ...` + `git push -f origin vX.Y.Z` |
+| 本地打包 `unsafe compression ratio` | 目录里有 `.codegraph/`、`window_host.log` | 打包前移出，打完放回（CI 干净 checkout 不受影响） |
+
+### 12.7 本地复现官方检查（可选，最省排查时间）
 
 ```bash
 git clone --filter=blob:none --depth 1 --sparse https://github.com/Project-N-E-K-O/N.E.K.O.git neko-src
 cd neko-src && git sparse-checkout set plugin config utils
-python -m plugin.neko_plugin_cli.cli check -r neko_daily_chronicle --skip-tests   # 等价 verify
-python -m plugin.neko_plugin_cli.cli check -r neko_daily_chronicle                # 等价 plugin-tests
+# 把插件复制到 plugin/plugins/neko_daily_chronicle（剔除 .git / 缓存）
+python -m plugin.neko_plugin_cli.cli check -r neko_daily_chronicle --skip-tests   # ≈ verify
+python -m plugin.neko_plugin_cli.cli check -r neko_daily_chronicle                # ≈ plugin-tests
 ```
 
-成功标志：`[OK] ... check --release passed`、`tests=passed`、`payload_hash_verified=True`。
-注意宿主 root `conftest.py` 依赖 `tests/clock_guard.py` 等辅助文件，稀疏检出要补齐，否则报 conftest ImportError。
+注意：宿主 root `conftest.py` 依赖 `tests/clock_guard.py`、`tests/fake_clock.py`、
+`tests/real_data_write_guard.py`、`tests/process_isolation.py`、`tests/storage_root_env_guard.py`，
+稀疏检出时需补齐，否则报 conftest ImportError；跑测试还需要 `pytest-randomly`、`pytest-timeout`、`pytest-asyncio`。
+验证完删掉 `neko-src`。
 
-### 12.7 权限声明
+### 12.8 权限声明维护
 
 `plugin.toml` 顶层 `[permissions.require]` / `[permissions.ask]` 必须覆盖代码扫描到的权限，每条带 `reason`：
 
 - `require`：核心功能必需，不要写 `background`；
 - `ask`：可选功能，可加 `background = true` + `background_reason`；
-- 目前扫描到的是 `system.fs:read`、`system.fs:write`、`system.env:read`、
-  `plugin_sdk.main_agent.messages:push`、`system.process:spawn`、`system.network:connect`。
+- 当前插件声明：`system.fs:read`、`system.fs:write`、`system.env:read`、
+  `plugin_sdk.main_agent.messages:push`（require），`system.network:connect`（ask）。
 
-缺 `[permissions]` 现在是 warning，官方已提示后续版本会升级为 error，新增功能时记得同步。
+新增/删除功能后，若扫描到的权限集合变化，必须同步这张表；官方已说明未来缺声明会从 warning 升级为 error。
+
+### 12.9 市场投稿表单填法
+
+| 字段 | 填什么 |
+| --- | --- |
+| 仓库地址 | `https://github.com/1432726867-droid/neko_daily_chronicle` |
+| 插件 ID | 自动读取 `plugin.toml`，不用填 |
+| 仓库内目录 | 留空（`plugin.toml` 在仓库根目录） |
+| 安装包附件 | 只有一个 `.neko-plugin` 时留空；同一 Release 有多个包时填附件全名 |
+
+不要手动改 Release 附件名，必须由标准发布流程生成。
