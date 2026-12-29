@@ -28,6 +28,9 @@ CAPSULE_AUTHORS = ("master", "catgirl")
 #: 已提醒过的胶囊 id 单独存一个文件，避免和 state.json 里的结算状态互相覆盖
 NOTIFIED_FILE_NAME = "capsule_notified.json"
 NOTIFIED_MAX_ITEMS = 1000
+#: 已由叙白打开过正文的胶囊 id：到期后一次只开一枚，开过的记在这里
+OPENED_FILE_NAME = "capsule_opened.json"
+OPENED_MAX_ITEMS = 1000
 
 
 def normalize_day(value: Any) -> str:
@@ -258,17 +261,57 @@ def save_notified_ids(store: Any, ids: list[str]) -> None:
         )
 
 
+def by_time(items: list[dict]) -> list[dict]:
+    """按「解锁日 + 封存时间」升序：先到期、先封存的排在前面（先开它）。"""
+
+    return sorted(items, key=lambda item: (item["unlock_day"], item["created_at"]))
+
+
+def opened_ids(store: Any) -> list[str]:
+    """已经由叙白打开过正文的胶囊 id（按打开顺序）。"""
+
+    path = Path(store.root) / OPENED_FILE_NAME
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    values = data.get("ids") if isinstance(data, Mapping) else data
+    if not isinstance(values, (list, tuple)):
+        return []
+    return [str(value) for value in values if value]
+
+
+def save_opened_ids(store: Any, ids: list[str]) -> None:
+    """写回已打开 id；只保留最近 ``OPENED_MAX_ITEMS`` 个。"""
+
+    path = Path(store.root) / OPENED_FILE_NAME
+    with store._lock:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        store._atomic_write(
+            path,
+            json.dumps(
+                {"ids": [str(value) for value in ids[-OPENED_MAX_ITEMS:] if value]},
+                ensure_ascii=False,
+                indent=2,
+            ),
+        )
+
+
 __all__ = [
     "CAPSULE_AUTHORS",
     "CAPSULE_MAX_CHARS",
     "CAPSULE_SUFFIX",
     "NOTIFIED_FILE_NAME",
+    "OPENED_FILE_NAME",
     "author_counts",
+    "by_time",
     "capsule_path",
     "list_all",
     "normalize_day",
     "notified_ids",
+    "opened_ids",
     "read",
     "save_notified_ids",
+    "save_opened_ids",
     "write",
 ]

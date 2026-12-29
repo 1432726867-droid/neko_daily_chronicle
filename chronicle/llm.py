@@ -350,12 +350,16 @@ def chat_completion(
     logger: Any = None,
     system: str | None = None,
     meta: dict | None = None,
+    max_tokens: int | None = None,
 ) -> tuple[str | None, str]:
     """同步直连 OpenAI 兼容接口，返回 ``(文本, 原因)``；失败时文本为 None。
 
     ``system`` / ``prompt`` 的顺序就是请求里的前缀顺序：把**固定不变**的
     人设、格式要求和当天素材放在前面，把**每次不同**的指令放在 ``prompt``
     末尾，DeepSeek 的自动前缀缓存才能命中（命中部分按缓存价计费）。
+
+    ``max_tokens`` 给了就写进请求体：像「女儿一句话」这种短输出，
+    不封顶时模型偶尔会写一大段，本地再怎么截断也已经付过输出费了。
     """
 
     import socket
@@ -365,14 +369,15 @@ def chat_completion(
     if system:
         messages.append({"role": "system", "content": system})
     messages.append({"role": "user", "content": prompt})
-    body = json.dumps(
-        {
-            "model": endpoint.model,
-            "messages": messages,
-            "temperature": temperature,
-            "stream": False,
-        }
-    ).encode("utf-8")
+    request_payload: dict[str, Any] = {
+        "model": endpoint.model,
+        "messages": messages,
+        "temperature": temperature,
+        "stream": False,
+    }
+    if max_tokens and int(max_tokens) > 0:
+        request_payload["max_tokens"] = int(max_tokens)
+    body = json.dumps(request_payload).encode("utf-8")
 
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if endpoint.api_key:
@@ -453,6 +458,7 @@ async def achat_completion(
     logger: Any = None,
     system: str | None = None,
     meta: dict | None = None,
+    max_tokens: int | None = None,
 ) -> tuple[str | None, str]:
     """异步包装：把阻塞的 urllib 调用丢到工作线程，不卡住事件循环。"""
 
@@ -467,6 +473,7 @@ async def achat_completion(
         logger=logger,
         system=system,
         meta=meta,
+        max_tokens=max_tokens,
     )
 
 

@@ -7,8 +7,14 @@
 
 规则（按 2026-12-22 的讨论）：
 - 启动词 / 退出词「完整词」= 用户消息里连续出现整段文字即命中（退出词优先）；
-- 启动词只把状态切成「运行」，不当场出声；退出词说完由女儿说一句离场的话；
-- 运行态持久化，重载后延续；重载后不主动出声，等下一轮用户说话再找机会插嘴；
+- 启动词当场上场说一句招呼（greet），不留空窗让猫娘自己演一个「女儿」；退出词说完由女儿说一句离场的话；
+  招呼/离场都走卡里的模板句，不调模型（一次上场只省两次调用，但没必要为两句话付费）；
+- 提示词按「稳定 → 追加 → 变化」排：长期记忆冻结在上场那一刻、在场流水只追加不改写、
+  只有末尾「此刻」每轮变——DeepSeek 自动前缀缓存才吃得到（见 ``build_prompt``）；
+- 每次上场向猫娘发一条不可见的「上场说明」约定：先等她开口、她说完再接，别替她说话/编台词/叙述动作（一次上场一条，靠 read 队列落在下一轮用户发言开头）；
+- 主人直呼她的名字 = 点名：跳过 20 秒冷却立刻接话，不再等猫娘先回完；
+- 运行态持久化：上次在运行，重载/重启后仍是运行态，不用再说启动词（1 小时计时从重载重新算）；重载后不主动出声，等下一轮用户说话再找机会插嘴；
+- 猫娘总是先回主人：女儿先等她回完（最多 6 秒），再把「主人这句 + 猫娘这句」作为【刚刚这一轮】喂给模型，能接住两个人的话；
 - 每轮用户说话时最多插一句；新用户消息一来，上一轮还没回来的生成直接作废；
 - 模型超时 / 不可用 / 输出为空 → 保持静默；用户在生成期间又说了 3 轮也作废；
 - 运行态超过 1 小时，或猫娘进入变猫模式 → 自动离场（静默，不出声）。
@@ -32,17 +38,23 @@ MEMORY_FILE = "memory.txt"
 #: 运行态多久自动离场（秒）
 AUTO_EXIT_SECONDS = 3600.0
 #: 等猫娘把用户这句回完再插话；超过这么久还没回就直接生成
-REPLY_WAIT_SECONDS = 4.0
+# 先等猫娘把主人这句回完再生成（她的回复也要喂进女儿上下文）；
+# 猫娘一般是 2-3 秒，留到 6 秒，等不到就直接生成。
+REPLY_WAIT_SECONDS = 6.0
 #: 两次插话之间至少间隔多久（秒），避免用户连发几条时她句句都接
 COOLDOWN_SECONDS = 20.0
 #: 生成期间用户又说了这么多轮，这句就作废
 STALE_ROUNDS = 3
 #: 一句台词的硬上限（秒）
 MAX_REPLY_CHARS = 60
-#: 带给模型的最近对话条数
-RECENT_TURN_LIMIT = 8
+#: 单次请求的输出封顶（token）：只回一句，别让模型写长段落白付输出费。
+MAX_OUTPUT_TOKENS = 100
+#: 在场的对话流水最多保留多少条（滑动窗口会把前缀缓存全部顶掉，所以给得比原来宽）
+RECENT_TURN_LIMIT = 24
 #: 句子太长时单条截断到这么多字（防止上下文被塞爆）
-TURN_TEXT_LIMIT = 200
+TURN_TEXT_LIMIT = 120
+#: 在场流水最多占多少字；超了才从最老那条整块丢（丢一次只掉一次缓存）
+TRANSCRIPT_CHARS = 2400
 #: 记忆最多带入多少条 / 多少字
 MEMORY_LIMIT = 12
 MEMORY_CHARS = 600
@@ -58,6 +70,8 @@ DEFAULT_PERSONA = """你叫{name}，是这个家里的小女儿，和{master}、
 DEFAULT_START_WORDS = ("女儿回来啦", "女儿来啦", "女儿出来玩")
 DEFAULT_EXIT_WORDS = ("女儿去玩吧", "女儿休息吧", "女儿拜拜")
 DEFAULT_LEAVE_FALLBACK = "那我先去玩啦，想我了再叫我～"
+#: 上场招呼的默认池子（轮着用，不调模型）；卡里写了 ``greet_fallback`` 就用卡里的
+DEFAULT_GREET_LINES = ("我来啦～", "嘿嘿，我出来啦！", "叫我干嘛呀～")
 
 DEFAULT_MEMORY_HEADER = """# 女儿的记忆：一行一条，和 AI 一起维护；# 开头的行不算。
 # 例如：
@@ -99,6 +113,7 @@ class DaughterCard:
     persona: str = DEFAULT_PERSONA
     start_words: list[str] = field(default_factory=lambda: list(DEFAULT_START_WORDS))
     exit_words: list[str] = field(default_factory=lambda: list(DEFAULT_EXIT_WORDS))
+    greet_fallback: str = ""
     leave_fallback: str = DEFAULT_LEAVE_FALLBACK
     max_chars: int = MAX_REPLY_CHARS
     recent_turns: int = RECENT_TURN_LIMIT
@@ -109,6 +124,7 @@ class DaughterCard:
             "persona": self.persona,
             "start_words": list(self.start_words),
             "exit_words": list(self.exit_words),
+            "greet_fallback": self.greet_fallback,
             "leave_fallback": self.leave_fallback,
             "max_chars": self.max_chars,
             "recent_turns": self.recent_turns,
@@ -129,6 +145,9 @@ class DaughterCard:
             card.start_words = _clean_words(data.get("start_words"))
         if "exit_words" in data:
             card.exit_words = _clean_words(data.get("exit_words"))
+        greet = str(data.get("greet_fallback") or "").strip()
+        if greet:
+            card.greet_fallback = greet
         fallback = str(data.get("leave_fallback") or "").strip()
         if fallback:
             card.leave_fallback = fallback
@@ -141,7 +160,8 @@ class DaughterCard:
             recent = int(data.get("recent_turns") or RECENT_TURN_LIMIT)
         except (TypeError, ValueError):
             recent = RECENT_TURN_LIMIT
-        card.recent_turns = max(0, min(30, recent))
+        # 0 = 不要流水；其余至少 20 条——条数太少等于滑动窗口，前缀缓存每轮都断。
+        card.recent_turns = 0 if recent <= 0 else max(20, min(80, recent))
         return card
 
 
@@ -339,7 +359,12 @@ def is_stale(turn_seq_now: int, turn_seq_snapshot: int) -> bool:
 
 
 def build_system(card: DaughterCard, *, master_name: str = "主人", catgirl_name: str = "猫娘") -> str:
-    """人设卡正文；卡片里的 {name}/{master}/{catgirl} 占位符运行时替换成配置称呼。"""
+    """人设卡正文 + 固定说话规则。
+
+    这一段是整条 prompt 的稳定前缀：只在改人设/称呼/字数上限时才变，
+    所以输出约束写在这里（而不是每轮的「此刻」里），缓存才吃得到。
+    占位符 ``{name}/{master}/{catgirl}`` 运行时替换成配置称呼。
+    """
 
     body = str(card.persona or "").strip()
     for key, value in (
@@ -348,7 +373,13 @@ def build_system(card: DaughterCard, *, master_name: str = "主人", catgirl_nam
         ("{catgirl}", str(catgirl_name or "猫娘")),
     ):
         body = body.replace(key, value or "")
-    return body
+    rules = (
+        "【说话方式】你就是这个小孩，用第一人称说话。"
+        f"一次只说一句，不超过 {max(10, int(card.max_chars or MAX_REPLY_CHARS))} 字；"
+        "可以带一个短短的括号动作，但不要写成段落、不要列条目、不要解释设定；"
+        "别重复刚才说过的话，也别自称助手或 AI。"
+    )
+    return f"{body}\n\n{rules}" if body else rules
 
 
 def format_turn_line(speaker: str, text: str) -> str:
@@ -358,17 +389,40 @@ def format_turn_line(speaker: str, text: str) -> str:
     return f"{_clean_text(speaker) or '有人'}：{clean}"
 
 
+def trim_transcript(lines: Sequence[str], *, max_lines: int = 0, max_chars: int = TRANSCRIPT_CHARS) -> list[str]:
+    """把在场流水裁到预算内：先按条数，再按字数丢最老的（宁可从开头整块掉，也不重排）。
+
+    只从**头部**丢是关键：剩下的仍然是一条完整的前缀，缓存还能继续命中；
+    要是中间重排或删改，后面每一轮都会 miss。
+    """
+
+    out = list(lines)
+    if max_lines and max_lines > 0 and len(out) > max_lines:
+        out = out[-max_lines:]
+    while len(out) > 1 and sum(len(item) + 1 for item in out) > max(0, int(max_chars)):
+        out.pop(0)
+    return out
+
+
 def build_prompt(
     card: DaughterCard,
     memory: Sequence[str],
     recent_lines: Sequence[str],
     *,
-    kind: str = "interject",
     master_name: str = "主人",
     catgirl_name: str = "猫娘",
+    focus: Sequence[tuple[str, str]] | None = None,
     now_ts: float | None = None,
 ) -> str:
-    """把「记忆 + 最近对话 + 此刻场景」拼成给模型的 user 消息（人设放在 system）。"""
+    """拼给模型的 user 消息，顺序刻意做成「稳定 → 追加 → 变化」：
+
+    1. 【你记得的事】长期记忆：上场那一刻就冻结，整场复用（最稳的前缀）；
+    2. 【刚刚的对话】在场流水：只追加、不改写（每次请求都是上一次的前缀）；
+    3. 【刚刚这一轮】只在流水还没写进去时补一刀（正常情况为空，不重复占 token）；
+    4. 【此刻】时间 + 指令：唯一每轮都变的部分，放在最后。
+
+    DeepSeek 按前缀自动缓存，前三段稳定就能按缓存价计费（约为未命中的 1/10）。
+    """
 
     clock = time.strftime("%H:%M", time.localtime(float(now_ts or time.time())))
     parts: list[str] = []
@@ -376,19 +430,45 @@ def build_prompt(
         parts.append("【你记得的事】\n" + "\n".join(f"- {item}" for item in memory))
     if recent_lines:
         parts.append("【刚刚的对话】\n" + "\n".join(recent_lines))
+    seen = set(recent_lines or ())
+    focus_lines = [
+        line
+        for line in (format_turn_line(spk, txt) for spk, txt in (focus or []) if _clean_text(txt))
+        if line not in seen
+    ]
+    if focus_lines:
+        parts.append("【刚刚这一轮】\n" + "\n".join(focus_lines))
     master = str(master_name or "主人")
     catgirl = str(catgirl_name or "猫娘")
-    if kind == "leave":
-        parts.append(
-            f"【此刻】现在是 {clock}，{master}让你先离开一下。"
-            f"用{card.name}的口吻说一句离场的话。"
-        )
-    else:
-        parts.append(
-            f"【此刻】现在是 {clock}，{master}和{catgirl}正在聊天。"
-            f"{card.name}凑过来，自然地说一句。"
-        )
+    parts.append(
+        f"【此刻】现在是 {clock}，{master}刚说完话，{catgirl}已经先回过了。"
+        f"{card.name}凑过来，用{card.name}的口吻自然接一句：可以回应{master}，也可以接{catgirl}的话。"
+    )
     return "\n\n".join(parts)
+
+
+def greet_line(card: DaughterCard, *, now_ts: float | None = None) -> str:
+    """上场招呼：卡里有写就用卡里的，否则从默认池子里轮着挑一句。不调模型。"""
+
+    custom = str(getattr(card, "greet_fallback", "") or "").strip()
+    if custom:
+        return custom
+    index = int(float(now_ts or time.time()) // 60) % len(DEFAULT_GREET_LINES)
+    return DEFAULT_GREET_LINES[index]
+
+
+def leave_line(card: DaughterCard) -> str:
+    """离场的话：同样走模板，模型不可用时也不会空着。"""
+
+    return str(getattr(card, "leave_fallback", "") or DEFAULT_LEAVE_FALLBACK).strip() or DEFAULT_LEAVE_FALLBACK
+
+
+def addressed_by_name(text: Any, name: str) -> bool:
+    """这句话有没有直呼小女儿的名字：主人点名时她该立刻接，而不是等冷却。"""
+
+    hay = _clean_text(text)
+    target = _clean_text(name)
+    return bool(hay and target and target in hay)
 
 
 def clean_reply(text: Any, name: str = "", max_chars: int = MAX_REPLY_CHARS) -> str:

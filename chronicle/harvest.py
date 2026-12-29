@@ -106,6 +106,60 @@ def looks_like_host_prompt(text: str) -> bool:
     return any(marker in text for marker in HOST_PROMPT_MARKERS)
 
 
+#: 猫娘「变成猫歇着/打盹/睡觉/出去玩 → 被叫回前台」时宿主环境提示的标记。
+#: 宿主侧模板（`CAT_GREETING_*` / 猫形态经历回归）中文固定含「变成猫咪」或「变成猫」，
+#: 并以「把你叫回来 / 把你叫醒、叫回来了」收尾；这里把其他语言版本的对应说法一并收下。
+CAT_SWITCH_PROMPT_MARKERS = (
+    "变成猫咪",
+    "变成猫",
+    "以猫的样子",
+    "turned into a little cat",
+    "猫の姿",
+    "고양이 모습",
+)
+CAT_SWITCH_BACK_MARKERS = (
+    "叫回来",
+    "叫醒",
+    "回到前台",
+    "切回",
+    "忙完了",
+    "called you back",
+    "called you awake",
+    "呼び戻してくれた",
+    "불러왔",
+)
+
+
+def is_cat_switch_prompt(text: str) -> bool:
+    """宿主的环境提示是不是在说「你刚才变成猫，现在被叫回来了」。"""
+
+    raw = str(text or "")
+    if not raw:
+        return False
+    if not any(marker in raw for marker in CAT_SWITCH_PROMPT_MARKERS):
+        return False
+    return any(marker in raw for marker in CAT_SWITCH_BACK_MARKERS)
+
+
+#: 猫娘被叫回前台后的开场白里常见的说法（「变成猫玩了一会，哥哥你终于回来啦」）。
+CAT_SWITCH_REPLY_CAT = ("变成猫", "变猫", "猫咪的样子", "以猫的样子")
+CAT_SWITCH_REPLY_BACK = (
+    "回来啦", "回来喵", "终于回来", "忙完啦", "忙完喵", "等了你", "等了哥哥",
+    "叫回", "叫醒", "玩了一会", "玩了一会儿",
+)
+
+
+def is_cat_switch_reply(text: str) -> bool:
+    """猫娘的这句话是不是「变成猫回来后的开场白」（只用于从备忘录素材里滤掉）。"""
+
+    raw = str(text or "")
+    if not raw or len(raw) > 80:
+        return False
+    if not any(marker in raw for marker in CAT_SWITCH_REPLY_CAT):
+        return False
+    return any(marker in raw for marker in CAT_SWITCH_REPLY_BACK)
+
+
 def infer_role(value: Any, default: str = ROLE_UNKNOWN) -> str:
     """把宿主的 role/type 字段映射成三种角色之一。"""
 

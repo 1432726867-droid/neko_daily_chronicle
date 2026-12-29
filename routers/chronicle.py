@@ -94,6 +94,7 @@ class ChronicleRouter(PluginRouter):
         with_diary: bool = False,
         **_,
     ):
+        self.main_plugin._allow_manual_llm()
         day = self.main_plugin._normalize_day(date) or local_day_key()
         result = await self.main_plugin._build_day(
             day, with_diary=bool(with_diary), use_llm=bool(with_llm), force=bool(force)
@@ -129,6 +130,7 @@ class ChronicleRouter(PluginRouter):
         metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_build_today(self, with_diary: bool = False, **_):
+        self.main_plugin._allow_manual_llm()
         day = local_day_key()
         result = await self.main_plugin._build_day(
             day, with_diary=bool(with_diary), use_llm=bool(with_diary), force=True
@@ -173,6 +175,7 @@ class ChronicleRouter(PluginRouter):
     async def entry_build_all(self, with_diary: bool = False, limit: int = 0, **_):
         if self.main_plugin.store is None:
             return Err(SdkError("插件尚未初始化完成"))
+        self.main_plugin._allow_manual_llm()
         days = self.main_plugin.store.list_raw_days()
         targeted = days[-int(limit):] if int(limit) > 0 else days
         done: list[dict] = []
@@ -230,6 +233,7 @@ class ChronicleRouter(PluginRouter):
     )
     async def entry_generate_diary(self, date: str = "", **_):
         day = self.main_plugin._normalize_day(date) or local_day_key()
+        self.main_plugin._allow_manual_llm()
         result = await self.main_plugin._build_day(day, with_diary=True, use_llm=True, force=True)
         self.main_plugin._panel_day = day
         return Ok(result)
@@ -474,6 +478,7 @@ class ChronicleRouter(PluginRouter):
         metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_tidy_memo(self, date: str = "", text: str = "", **_):
+        self.main_plugin._allow_manual_llm()
         if self.main_plugin.store is None:
             return Err(SdkError("插件尚未初始化完成"))
         day = self.main_plugin._normalize_day(date) or local_day_key()
@@ -485,42 +490,52 @@ class ChronicleRouter(PluginRouter):
             return Err(
                 SdkError("还没有可用的模型配置，请先在「模型配置」里填写 API 地址和密钥")
             )
-        # 手动整理：先删掉「当天记录」旧正文，再按对话分段用模型重新概括生成
-        # （不再把整份备忘录塞给模型改写，避免长备忘录一次输出超时/跑偏）
-        cleaned, error, attempts_used = await self.main_plugin._regenerate_memo_from_dialogue(
+        # 手动整理：只对备忘录里已有的内容去重、改写、生成标题与记忆卡
+        # （备忘录是宿主 system 记录的摘抄，不再按对话重新生成）
+        cleanup, error, attempts_used, sections = await self.main_plugin._tidy_memo_content(
             day, memo_text
         )
-        if not cleaned:
-            if error == "no_turns":
-                return Err(SdkError("这一天没有可用的对话原文，无法重新生成备忘录"))
-            if error == "no_llm":
-                return Err(SdkError("还没有可用的模型配置，请先在「模型配置」里填写 API 地址和密钥"))
+        if not cleanup:
             if error == "empty":
                 return Err(SdkError("模型返回了空内容，备忘录已恢复原样"))
+            if error == "too_different":
+                return Err(SdkError("整理结果与原备忘录差异过大，已放弃写回"))
             return Err(
                 SdkError(
                     f"模型请求失败（{llm_mod.reason_text(error)}，共尝试 {attempts_used} 次），"
                     "已恢复原备忘录"
                 )
             )
-        memo_mod.write(self.main_plugin.store, day, cleaned)
+        memo_mod.write(self.main_plugin.store, day, cleanup)
+        saved_cards = 0
+        if self.main_plugin._memo_branch_active(day, cleanup):
+            try:
+                saved_cards = self.main_plugin._save_memory_cards(
+                    day,
+                    sections,
+                    cleanup,
+                    max_cards=int(getattr(self.main_plugin.cfg, "cards_daily_max", 2) or 2),
+                )
+            except Exception as exc:  # noqa: BLE001 - 卡片失败不影响备忘录整理
+                self.main_plugin.logger.warning("写入记忆卡失败：{}（{}）", day, exc)
         tidied_at = time.strftime("%Y-%m-%d %H:%M")
         memo_mod.write_tidy_mark(self.main_plugin.store, day, tidied_at)
         self.main_plugin.logger.info(
             "备忘录已整理：{}（{} → {} 字，第 {} 次尝试）",
             day,
             len(memo_text),
-            len(cleaned),
+            len(cleanup),
             attempts_used,
         )
         return Ok(
             {
                 "date": day,
                 "before_chars": len(memo_text),
-                "after_chars": len(cleaned),
-                "text": cleaned,
+                "after_chars": len(cleanup),
+                "text": cleanup,
                 "tidied_at": tidied_at,
                 "attempts": attempts_used,
+                "cards": saved_cards,
             }
         )
 
@@ -644,7 +659,7 @@ class ChronicleRouter(PluginRouter):
         self.main_plugin._panel_day = day
         return Ok({"selected": day})
 
-    # ── 历史积压补录（半小时一天，每天上限 10 天）──────────────────
+    # ── 历史补漏（5 天一个周期、18-21 点补；漏跑的下次一起补）──────────
 
     @plugin_entry(
         id="backfill_start",
@@ -652,8 +667,9 @@ class ChronicleRouter(PluginRouter):
         description=tr(
             "entries.backfillStart.description",
             default=(
-                "把历史上还没整理好的日期排队补：每隔一段时间整理一天，"
-                "每天最多整理 10 天，队列空了自动停。"
+                "打开自动补漏：每 5 天检查一次缺日记/缺整理的日期，"
+                "只在 18-21 点之间补，一次最多补 5 天；"
+                "插件中途没开、错过周期，下次窗口会把漏掉的日期一起补上。"
             ),
         ),
         input_schema={
@@ -661,12 +677,16 @@ class ChronicleRouter(PluginRouter):
             "properties": {
                 "interval_minutes": {
                     "type": "integer",
-                    "description": tr("fields.backfillInterval", default="每隔多少分钟整理一天"),
+                    "description": tr(
+                        "fields.backfillInterval", default="已废弃（固定 5 天一个周期），保留兼容"
+                    ),
                     "default": 30,
                 },
                 "limit_per_day": {
                     "type": "integer",
-                    "description": tr("fields.backfillLimit", default="每天最多整理几天"),
+                    "description": tr(
+                        "fields.backfillLimit", default="已废弃（固定一次最多 5 天），保留兼容"
+                    ),
                     "default": 10,
                 },
             },
@@ -683,21 +703,20 @@ class ChronicleRouter(PluginRouter):
         state = plugin.store.load_state()
         job = plugin._load_backfill(state)
         job["enabled"] = True
-        job["interval"] = max(60, int(interval_minutes or 30) * 60)
-        job["limit_per_day"] = max(1, int(limit_per_day or 10))
-        job["last_run_ts"] = 0.0
+        job["auto"] = True
+        # 清掉检查水位：下一拍就立刻按「最近 5 天」补一轮
+        job["last_check_ts"] = 0.0
+        job["last_check_day"] = ""
+        job["catching_up"] = False
         plugin._save_backfill(state, job)
         pending = await asyncio.to_thread(plugin._backfill_candidates)
-        plugin.logger.info(
-            "历史补录已启动：间隔 {} 秒，每天上限 {} 天，待补 {} 天",
-            job["interval"], job["limit_per_day"], len(pending),
-        )
+        plugin.logger.info("历史补漏已启动：待补 {} 天（5 天一个周期）", len(pending))
         return Ok(
             {
                 "status": "started",
                 "pending": len(pending),
-                "interval_minutes": job["interval"] // 60,
-                "limit_per_day": job["limit_per_day"],
+                "check_days": 5,
+                "per_run": 5,
             }
         )
 
@@ -715,6 +734,7 @@ class ChronicleRouter(PluginRouter):
         state = plugin.store.load_state()
         job = plugin._load_backfill(state)
         job["enabled"] = False
+        job["auto"] = False
         plugin._save_backfill(state, job)
         return Ok({"status": "stopped", "done": len(job.get("done") or [])})
 
@@ -723,9 +743,9 @@ class ChronicleRouter(PluginRouter):
         name=tr("entries.backfillStatus.name", default="查看历史积压进度"),
         description=tr(
             "entries.backfillStatus.description",
-            default="看队列是否在跑、今天已经整理几天、还剩几天。",
+            default="看补漏是否开着、上次检查时间、还剩几天、最近几次运行记录。",
         ),
-        llm_result_fields=["status", "pending", "count_today"],
+        llm_result_fields=["status", "pending", "last_result"],
         metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_backfill_status(self, **_):
@@ -735,24 +755,25 @@ class ChronicleRouter(PluginRouter):
         state = plugin.store.load_state()
         job = plugin._load_backfill(state)
         pending = await asyncio.to_thread(plugin._backfill_candidates)
+        last_check = float(job.get("last_check_ts") or 0.0)
         return Ok(
             {
-                "status": "running" if job.get("enabled") else "stopped",
+                "status": "running" if job.get("auto", True) else "stopped",
                 "pending": len(pending),
-                "count_today": int(job.get("count") or 0)
-                if job.get("count_date") == local_day_key()
-                else 0,
-                "limit_per_day": int(job.get("limit_per_day") or 10),
-                "interval_minutes": int(job.get("interval") or 1800) // 60,
                 "done": len(job.get("done") or []),
-                "next_in_seconds": max(
-                    0,
-                    int(
-                        float(job.get("interval") or 1800)
-                        - (time.time() - float(job.get("last_run_ts") or 0.0))
-                    ),
-                )
-                if job.get("last_run_ts")
+                "catching_up": bool(job.get("catching_up")),
+                "since_day": str(job.get("last_check_day") or ""),
+                "last_check_day": str(job.get("last_check_day") or ""),
+                "last_check_at": time.strftime("%Y-%m-%d %H:%M", time.localtime(last_check))
+                if last_check
+                else "",
+                "last_result": str(job.get("last_result") or ""),
+                "check_days": 5,
+                "per_run": 5,
+                "window": "18:00-21:00",
+                "next_in_seconds": max(0, int(5 * 86400 - (time.time() - last_check)))
+                if last_check
                 else 0,
+                "runs": list(job.get("runs") or [])[-5:],
             }
         )

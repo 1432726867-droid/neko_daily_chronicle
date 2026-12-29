@@ -26,7 +26,9 @@ DEDUPE_WINDOW_SECONDS = 30
 #: 跨来源合并同一句话的时间窗口（秒）。不同来源的时间戳口径不同
 #: （总线记发言时刻，宿主存储记这一轮落盘的时刻），所以要给一个更宽的窗口；
 #: 只对**来源不同**的副本生效，角色真的连说两次相同的话仍然会保留。
-CROSS_SOURCE_WINDOW_SECONDS = 600
+#: 2026-12-29 实测：宿主 ``host.store`` 补录同一句回复比总线晚 10–13 分钟，
+#: 600 秒会漏，取 1800 秒覆盖这段漂移。
+CROSS_SOURCE_WINDOW_SECONDS = 1800
 
 _WS_RE = re.compile(r"[ \t\u3000]+")
 _MULTI_NL_RE = re.compile(r"\n{3,}")
@@ -131,12 +133,15 @@ class Turn:
     source: str = "unknown"
     turn_id: str = ""
     meta: dict = field(default_factory=dict)
+    #: 归属的宿主角色（档案名）。空串表示"沿用当前角色"，兼容改造前的旧数据。
+    character: str = ""
 
     def __post_init__(self) -> None:
         self.ts = coerce_timestamp(self.ts)
         self.text = normalize_text(self.text)
         self.role = self.role if self.role in ROLES else ROLE_UNKNOWN
         self.speaker = str(self.speaker or "").strip()
+        self.character = str(self.character or "").strip()
 
     # ── 派生信息 ────────────────────────────────────────────────────
 
@@ -208,6 +213,7 @@ class Turn:
             "text": self.text,
             "source": self.source,
             "turn_id": self.turn_id,
+            "character": self.character,
             "meta": dict(self.meta or {}),
         }
 
@@ -227,6 +233,7 @@ class Turn:
             source=str(data.get("source") or "unknown"),
             turn_id=str(data.get("turn_id") or ""),
             meta=dict(meta) if isinstance(meta, Mapping) else {},
+            character=str(data.get("character") or ""),
         )
 
 
@@ -236,16 +243,29 @@ def sort_turns(turns: Iterable[Turn]) -> list[Turn]:
     return sorted(turns, key=lambda item: (item.ts, item.source))
 
 
-def visible_turns(turns: Iterable[Turn], *, include_system: bool = False) -> list[Turn]:
-    """"用户视角"的轮次：去掉空文本，默认再滤掉系统/环境提示。
+def visible_turns(
+    turns: Iterable[Turn],
+    *,
+    include_system: bool = False,
+    include_spirit: bool = False,
+) -> list[Turn]:
+    """"用户视角"的轮次：去掉空文本，默认再滤掉系统/环境提示与精灵提醒。
 
     章节、日记、浏览页、给猫娘的工具**必须**都走这一份，否则同一个 ``#12``
     在不同地方指的不是同一条（实测踩过：界面把环境提示算成第 1 条，章节把它滤掉，
     于是两边的序号整体错开一位）。
+
+    ``ROLE_SPIRIT`` 是叙白递进猫娘上下文的提醒语（"想写就调用 write_diary"这类），
+    不是两个人的对话，占一个序号会让当天第 N 条指错（2026-12-29 实测：
+    当天第 30 条是提醒语而不是对话）。
     """
 
     return [
-        turn for turn in turns if turn.text and (include_system or turn.role != ROLE_SYSTEM)
+        turn
+        for turn in turns
+        if turn.text
+        and (include_system or turn.role != ROLE_SYSTEM)
+        and (include_spirit or turn.role != ROLE_SPIRIT)
     ]
 
 

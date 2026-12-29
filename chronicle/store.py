@@ -28,7 +28,7 @@ import time
 import uuid
 from collections import OrderedDict
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from .chapter import build_index
 from .diary import (
@@ -791,7 +791,7 @@ class ChronicleStore:
             return {"updated": False, "reason": "missing_id"}
         with self._lock:
             entries = self._load_cat_entries(day)
-            for item in entries:
+            for index, item in enumerate(entries):
                 if item.get("id") != target or item.get("deleted"):
                     continue
                 if text is not None:
@@ -811,9 +811,10 @@ class ChronicleStore:
                         visibility, item.get("visibility") or "public"
                     )
                 item["updated_at"] = self._iso_moment(now)
-                item = self._clean_cat_entry(item, day)
+                # 落盘的必须是清洗后的条目，否则「返回的」和「以后读到的」会不一样
+                entries[index] = self._clean_cat_entry(item, day)
                 self._save_cat_entries(day, entries)
-                return {"updated": True, "day": day, "entry": dict(item)}
+                return {"updated": True, "day": day, "entry": dict(entries[index])}
         return {"updated": False, "reason": "not_found"}
 
     def delete_cat_diary_entry(
@@ -1110,6 +1111,26 @@ class ChronicleStore:
                 )
             except OSError:
                 pass
+
+    def update_state(self, mutate: Callable[[dict], None]) -> dict:
+        """在锁里完成「读 → 改 → 写」，返回改完的状态。
+
+        定时器各跑在独立线程里，很多写入是「读一份 state、改一个键、整份写回」。
+        中间一旦夹着 ``await``（日包可能跑十几分钟），整份写回就会把别的线程
+        刚写进去的键（探活结果、备忘录游标、补漏计划…）一起回滚。
+        所有状态写入都走这里，只改自己关心的键。
+        """
+
+        with self._lock:
+            state = self.load_state()
+            mutate(state)
+            try:
+                self._atomic_write(
+                    self.state_path, json.dumps(dict(state), ensure_ascii=False, indent=2)
+                )
+            except OSError:
+                pass
+            return state
 
     # ── 检索 ────────────────────────────────────────────────────────
 

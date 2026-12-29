@@ -48,21 +48,34 @@ def normalize_command(text: str) -> str:
     return " ".join(str(text or "").strip().split())
 
 
-#: 「打开拾光」这类自然说法里，允许出现在拾光前面的动词（长的排前面）。
-COMMAND_VERBS = (
-    "麻烦帮我打开", "麻烦打开", "帮我打开", "帮我开一下", "帮我开",
-    "打开一下", "开启一下", "启动一下", "打开", "开启", "启动", "开一下",
-)
+#: 自然说法只认这两种固定写法（外加配置里的 ``#拾光`` 这类命令），别的说法都不算，
+#: 免得正常聊天里提到「拾光」就误开窗。前面的「叙白」用配置里的精灵名。
+DEFAULT_SPIRIT_NAME = "叙白"
 
-#: 不带动词、直接说「拾光」时，只认这么短的句子，免得正常聊天里提到就误触。
-COMMAND_BARE_LIMIT = 15
+#: 命令末尾的语气词与标点：「打开拾光吧」「拾光 蛋糕呀」里的这些不算搜索词。
+_QUERY_TRIM_CHARS = "吧呀啊哦嘛啦呢呗喵哈 ：:，,、-—。．.！!？?~～"
 
 
-def parse_command(text: str, command: str = DEFAULT_COMMAND) -> str | None:
+def _clean_query(text: str) -> str:
+    """搜索词去掉首尾的标点和语气词，别让「打开拾光吧」去搜一个「吧」。"""
+
+    query = str(text or "").strip()
+    while query and query[-1] in _QUERY_TRIM_CHARS:
+        query = query[:-1].strip()
+    return query
+
+
+def parse_command(
+    text: str, command: str = DEFAULT_COMMAND, spirit_name: str = DEFAULT_SPIRIT_NAME
+) -> str | None:
     """返回命令后面的搜索词；不匹配时返回 ``None``。
 
-    除了配置里的 ``#拾光``，也认「打开拾光」「拾光 蛋糕」这两种自然说法，
-    只在消息开头匹配，普通聊天里提到拾光不会误触。
+    只认三种写法，避免误触：
+    1. 配置里的命令：``#拾光``、``#拾光 雨天``；
+    2. ``打开拾光``、``打开拾光 雨天``；
+    3. ``叙白打开拾光``（精灵名取配置 ``spirit_name``，``叙白`` 永远也认）。
+
+    其余说法（「帮我打开拾光」「拾光 蛋糕」「启动拾光」…）一律不算命令。
     """
 
     body = normalize_command(text)
@@ -72,14 +85,14 @@ def parse_command(text: str, command: str = DEFAULT_COMMAND) -> str | None:
     core = prefix.lstrip("#").strip() or DEFAULT_COMMAND.lstrip("#")
     lowered = body.casefold()
     if lowered.startswith(prefix.casefold()):
-        return body[len(prefix):].lstrip(" ：:，,、-—")
-    for verb in COMMAND_VERBS:
-        if lowered.startswith(verb):
-            rest = body[len(verb):].lstrip(" ：:，,、-—")
-            if rest.casefold().startswith(core.casefold()):
-                return rest[len(core):].lstrip(" ：:，,、-—")
-    if lowered.startswith(core.casefold()) and len(body) <= COMMAND_BARE_LIMIT:
-        return body[len(core):].lstrip(" ：:，,、-—")
+        return _clean_query(body[len(prefix):].lstrip(" ：:，,、-—"))
+    spirit = normalize_command(spirit_name) or DEFAULT_SPIRIT_NAME
+    heads = [f"打开{core}", f"{DEFAULT_SPIRIT_NAME}打开{core}"]
+    if spirit != DEFAULT_SPIRIT_NAME:
+        heads.append(f"{spirit}打开{core}")
+    for head in heads:
+        if lowered.startswith(head.casefold()):
+            return _clean_query(body[len(head):].lstrip(" ：:，,、-—"))
     return None
 
 

@@ -130,6 +130,11 @@ class ChronicleConfig:
     #: 单次模型请求失败后的重试次数上限（含第一次，共尝试这么多次）。
     llm_retry_attempts: int = 3
     llm_temperature: float = 0.4
+    #: 模型单价（元 / 百万 token）：缓存命中输入、未命中输入、输出。
+    #: 默认取 DeepSeek 官方人民币价，换供应商时改这三项即可让用量看板重新估算。
+    price_cache_hit: float = 0.5
+    price_cache_miss: float = 4.0
+    price_output: float = 12.0
     diary_source: str = "memor"
     memo_append_mode: str = "tail"
 
@@ -220,7 +225,7 @@ class ChronicleConfig:
 
     # 每日备忘录（抓宿主 recent.json 的 system 备忘录，只追加新增段）
     memo_enabled: bool = True
-    # 每日备忘录取自宿主（定时器固定 30 分钟一次）；本字段仅兼容历史配置的读取。
+    # 距上次抓取满这么多秒就抓一次（另一条线是同一天新对话满 20 条也抓；抓完两条线一起归零）
     memo_fetch_seconds: int = 1800
     auto_title_from_memo: bool = True
     #: 用模型整理备忘录时顺带给出的章节标题；关掉就回落到随机备忘录行/模板
@@ -274,6 +279,19 @@ class ChronicleConfig:
         if section is None:
             cfg.warnings = ["未找到 [chronicle] 配置段，全部使用默认值"]
             return cfg
+        # 宿主把配置页保存写成「根级扁平键」（"chronicle.daughter_enabled" = true），
+        # 而 [chronicle] 段落里只有安装时快照的一部分键。冷启动若只认段落，
+        # 段里没有的新键（女儿/放映厅/拾光/记忆卡开关…）会全部回落默认值——
+        # 症状就是「配置页保存后生效，重载插件又变回关闭」。扁平键是配置页
+        # 最近一次真正保存的值，优先级高于段落。
+        flat: dict[str, Any] = {}
+        for name in SECTION_NAMES:
+            prefix = f"{name}."
+            for key, value in config.items():
+                if isinstance(key, str) and key.startswith(prefix) and len(key) > len(prefix):
+                    flat[key[len(prefix):]] = value
+        if flat:
+            section = {**section, **flat}
 
         def note(key: str, value: Any, fallback: Any) -> None:
             warnings.append(f"{key}={value!r} 非法，已回落到 {fallback!r}")
@@ -452,6 +470,15 @@ class ChronicleConfig:
         cfg.llm_retry_attempts = int_field(
             "llm_retry_attempts", cfg.llm_retry_attempts, minimum=1, maximum=5
         )
+        cfg.price_cache_hit = float_field(
+            "price_cache_hit", cfg.price_cache_hit, minimum=0.0, maximum=1000.0
+        )
+        cfg.price_cache_miss = float_field(
+            "price_cache_miss", cfg.price_cache_miss, minimum=0.0, maximum=1000.0
+        )
+        cfg.price_output = float_field(
+            "price_output", cfg.price_output, minimum=0.0, maximum=1000.0
+        )
         cfg.poll_memory_limit = int_field(
             "poll_memory_limit", cfg.poll_memory_limit, minimum=1, maximum=500
         )
@@ -603,6 +630,9 @@ class ChronicleConfig:
             "llm_timeout_seconds": self.llm_timeout_seconds,
             "llm_retry_attempts": self.llm_retry_attempts,
             "llm_temperature": self.llm_temperature,
+            "price_cache_hit": self.price_cache_hit,
+            "price_cache_miss": self.price_cache_miss,
+            "price_output": self.price_output,
             "capture_all_sources": self.capture_all_sources,
             "poll_memory_limit": self.poll_memory_limit,
             "poll_conversation_limit": self.poll_conversation_limit,

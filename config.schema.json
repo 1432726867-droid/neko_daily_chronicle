@@ -13,16 +13,16 @@
             "transcript",
             "auto"
           ],
-          "title": "日记正文来源",
+          "title": "素材选择（整天）",
           "default": "memor",
-          "description": "memor：只用当天备忘录生成（不附对话原话）；transcript：只用当天对话原话生成；auto：有备忘录时用备忘录，否则用对话原话。",
+          "description": "memor（使用备忘录）：先整理备忘录、去重，之后标题、记忆卡、日记整天都用整理后的备忘录这一份素材，不附对话原话；transcript（使用对话）：把前情提要以外的备忘录正文挪进隐藏存档，用对话重构备忘录，标题、记忆卡、日记整天都用对话原话这一份素材；auto：有备忘录时按备忘录走，没有时按对话走。",
           "x-title-i18n": {
-            "zh-CN": "日记正文来源",
-            "en": "Diary body source"
+            "zh-CN": "素材选择（整天）",
+            "en": "Daily material branch"
           },
           "x-description-i18n": {
-            "zh-CN": "memor：只用当天备忘录生成（不附对话原话）；transcript：只用当天对话原话生成；auto：有备忘录时用备忘录，否则用对话原话。",
-            "en": "memor: prioritize the memo, conversation as backup (default); transcript: raw conversation only; auto: automatic."
+            "zh-CN": "memor（使用备忘录）：先整理备忘录、去重，之后标题、记忆卡、日记整天都用整理后的备忘录这一份素材，不附对话原话；transcript（使用对话）：把前情提要以外的备忘录正文挪进隐藏存档，用对话重构备忘录，标题、记忆卡、日记整天都用对话原话这一份素材；auto：有备忘录时按备忘录走，没有时按对话走。",
+            "en": "memor: tidy and dedupe the memo first, then use that memo only for title, cards and diary; transcript: archive the memo body (hidden), rebuild the memo from dialogue, and use the transcript only for title, cards and diary; auto: memo when present, otherwise transcript."
           }
         },
         "memo_append_mode": {
@@ -798,6 +798,39 @@
           "x-title-i18n": {
             "zh-CN": "模型温度",
             "en": "Model temperature"
+          }
+        },
+        "price_cache_hit": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1000,
+          "title": "缓存命中输入单价（元/百万 token）",
+          "default": 0.5,
+          "x-title-i18n": {
+            "zh-CN": "缓存命中输入单价（元/百万 token）",
+            "en": "Cached input price (CNY per 1M tokens)"
+          }
+        },
+        "price_cache_miss": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1000,
+          "title": "未命中输入单价（元/百万 token）",
+          "default": 4,
+          "x-title-i18n": {
+            "zh-CN": "未命中输入单价（元/百万 token）",
+            "en": "Uncached input price (CNY per 1M tokens)"
+          }
+        },
+        "price_output": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1000,
+          "title": "输出单价（元/百万 token）",
+          "default": 12,
+          "x-title-i18n": {
+            "zh-CN": "输出单价（元/百万 token）",
+            "en": "Output price (CNY per 1M tokens)"
           }
         },
         "capture_all_sources": {

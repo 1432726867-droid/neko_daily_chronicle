@@ -58,6 +58,28 @@
 
   /* ── 按钮条：ghost 浅粉胶囊 + 粉→桃渐变主按钮 ────── */
   .bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 12px; }
+  /* 「选中日期」那一组：只让两项按钮紧挨着，不再画外框 */
+  .bar-group {
+    display: inline-flex; align-items: center; gap: 8px;
+  }
+  .bar-group > button { white-space: nowrap; }
+  @media (max-width: 560px) {
+    .bar-group { flex: 1 1 100%; }
+    .bar-group > button { flex: 1 1 0; min-width: 0; padding: 8px 6px; font-size: 12px; white-space: normal; }
+  }
+  /* 搜索框 + 搜索按钮是一个整体：任何宽度都紧贴在一起，绝不分开换行 */
+  .search-group {
+    display: flex; flex-wrap: nowrap; align-items: stretch;
+    flex: 1 1 300px; min-width: 220px; max-width: 420px;
+  }
+  .search-group > input {
+    flex: 1 1 auto; min-width: 0;
+    border-top-right-radius: 0; border-bottom-right-radius: 0; border-right: none;
+  }
+  .search-group > button {
+    flex: 0 0 auto; white-space: nowrap;
+    border-top-left-radius: 0; border-bottom-left-radius: 0;
+  }
   button {
     border: none; cursor: pointer; font-size: 13px; font-weight: 600;
     padding: 8px 16px; border-radius: 10px; font-family: inherit;
@@ -196,6 +218,17 @@
     border-color: var(--accent); background: var(--accent);
     box-shadow: inset 0 0 0 3px #fff;
   }
+  /* 模型用量（嵌在模型配置弹窗里，按天记费用） */
+  .usage-block {
+    margin-top: 14px; padding-top: 10px;
+    border-top: 1px dashed var(--line-soft);
+  }
+  .usage-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .usage-title { font-size: 13px; font-weight: 800; color: var(--text); }
+  .usage-scroll { max-height: 180px; overflow: auto; }
+  .usage-scroll table { font-size: 12px; }
+  .usage-recent-box { margin-top: 8px; }
+  .usage-recent-box .results { max-height: 96px; overflow: auto; margin: 4px 0 0; }
   .model-toggle {
     border: none; background: transparent; cursor: pointer;
     color: var(--muted); font-size: 14px; padding: 0 4px;
@@ -248,9 +281,22 @@
   .config-field .check input { width: auto; }
   .daughter-status-line { font-size: 13px; margin-bottom: 4px; }
   .daughter-status-line b { color: var(--accent); }
+  .daughter-model-warn { color: var(--warn); font-weight: 600; }
   .daughter-words { display: flex; gap: 8px; flex-wrap: wrap; }
   .daughter-words input { flex: 1 1 120px; }
   .daughter-save-msg { font-size: 12px; color: var(--muted); margin-right: auto; align-self: center; }
+  .daughter-memory-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .daughter-memory-bar .muted { flex: 1 1 auto; font-size: 12px; }
+  .daughter-memory-layer { margin-top: 8px; }
+  .daughter-memory-layer .layer-title { font-size: 12px; font-weight: 600; color: var(--text); margin: 6px 0 3px; }
+  .daughter-memory-row {
+    display: flex; align-items: flex-start; gap: 8px; padding: 4px 0;
+    border-bottom: 1px dashed var(--line-soft); font-size: 12px; line-height: 1.5;
+  }
+  .daughter-memory-row .text { flex: 1 1 auto; word-break: break-word; }
+  .daughter-memory-row .meta { flex: 0 0 auto; color: var(--muted); font-size: 11px; }
+  .daughter-memory-row button { flex: 0 0 auto; font-size: 11px; padding: 1px 7px; }
+  .daughter-memory-empty { font-size: 12px; color: var(--muted); padding: 3px 0; }
   .fetch-drop {
     margin: 0 0 10px; border: 1px solid var(--line-soft); border-radius: 10px;
     max-height: 160px; overflow: auto; background: #fff8fa;
@@ -577,11 +623,15 @@
   <div class="sub">主人~让猫娘看看今天都记下了什么吧~喵呜~（点任意一行对话，即可让猫娘念给你听）</div>
   <div class="bar">
     <button class="primary" id="btn-harvest">🔄 立即补录</button>
-    <button id="btn-tidy-selected">📝 整理备忘录（选中日期）</button>
-    <button id="btn-diary">📔 生成日记</button>
-    <button id="btn-cards-selected">📇 生成记忆卡（选中日期）</button>
-    <input id="search" placeholder="搜索对话原文，例如：油菜花" style="min-width:240px" />
-    <button id="btn-search">🔍 搜索</button>
+    <div class="bar-group" title="先选择下方日期">
+      <button id="btn-tidy-selected">📝 整理备忘录</button>
+      <button id="btn-cards-selected">📇 生成记忆卡</button>
+    </div>
+    <button id="btn-diary" title="为下面选择日期写日记">📔 生成日记</button>
+    <div class="search-group">
+      <input id="search" placeholder="搜索对话原文，例如：油菜花" />
+      <button id="btn-search">🔍 搜索</button>
+    </div>
     <button id="btn-models">⚙️ 模型配置</button>
     <button id="btn-config">🛠️ 插件配置</button>
     <button id="btn-gallery">🖼️ 相册合集</button>
@@ -604,6 +654,24 @@
     <div id="fetch-drop" class="fetch-drop" hidden></div>
     <div id="models-list"></div>
     <button id="btn-add-model" class="add-model">＋ 添加模型</button>
+    <div class="usage-block">
+      <div class="usage-head">
+        <span class="usage-title">📊 模型用量</span>
+        <span class="muted" id="usage-meta">按天统计</span>
+        <button id="btn-usage-refresh">刷新</button>
+      </div>
+      <div class="hint" id="usage-totals" style="margin:6px 0 8px"></div>
+      <div class="usage-scroll">
+        <table>
+          <thead><tr><th>日期</th><th>调用</th><th>输入</th><th>输出</th><th>约花费(元)</th></tr></thead>
+          <tbody id="usage-rows"></tbody>
+        </table>
+      </div>
+      <details class="usage-recent-box">
+        <summary class="hint">最近调用</summary>
+        <ul class="results" id="usage-recent"></ul>
+      </details>
+    </div>
     <div class="modal-foot">
       <button id="btn-cancel-models">取消</button>
       <button id="btn-save-models" class="primary">保存</button>
@@ -695,8 +763,18 @@
       <input id="d-leave-fallback" />
     </div>
     <div class="config-field">
-      <label for="d-memory">记忆（一行一条，# 开头的行是注释；生成时会带最近 12 条）</label>
+      <label for="d-memory">记忆（一行一条，# 开头的行是注释；手写内容受保护、会优先带入对话）</label>
       <textarea id="d-memory" style="min-height:110px" placeholder="例如：爸爸最近在学 ESP32"></textarea>
+    </div>
+    <div class="config-field">
+      <label>五维记忆（工作 / 近期 / 事实 / 反思 / 人格）</label>
+      <div class="daughter-memory-bar">
+        <span class="muted" id="daughter-memory-counts">事实 0 · 反思 0 · 人格 0 · 最近 0</span>
+        <button id="btn-daughter-tidy">一键整理</button>
+      </div>
+      <div class="desc">只有点「一键整理」才调用模型（一次整理 2 次短调用）；平时只在事实 / 反思 / 人格里挑最相关的几条带进对话。手写记忆仍用上面那个框，受保护、不参与衰减。</div>
+      <div class="daughter-save-msg" id="daughter-memory-msg"></div>
+      <div class="daughter-memory-layer" id="daughter-memory-layers"></div>
     </div>
     <div class="daughter-words">
       <div class="config-field" style="flex:1 1 160px">
@@ -956,7 +1034,7 @@
         <button id="btn-tidy-memo">✨ 整理备忘录</button>
         <button id="btn-fetch-memo" class="primary">立即抓取</button>
       </div>
-      <div class="hint" style="margin:0 0 8px"><span id="memo-tidy-hint" style="color:var(--accent);font-weight:600"></span>每隔约 30 分钟抓一次宿主的 system 备忘录，只追加新增段；可在此手动修改或立即抓取。</div>
+      <div class="hint" style="margin:0 0 8px"><span id="memo-tidy-hint" style="color:var(--accent);font-weight:600"></span>每隔约 30 分钟读一次宿主的 system 备忘录：当天第一条压成【前情提要】，之后新增内容去重后追加进【当天记录】；可在此手动修改或立即抓取。</div>
       <textarea id="memo" rows="18" style="width:100%; padding:8px; border:1px solid var(--line); border-radius:10px; font:13px/1.7 Consolas,'Microsoft YaHei',monospace; box-sizing:border-box" placeholder="每天新增的备忘录会自动追加到这里……"></textarea>
     </div>
     <div id="view-cards" hidden>
@@ -2418,11 +2496,17 @@ function fillDaughterPage(data) {
   $("d-memory").value = (data && data.memory_text) || "";
   const status = $("daughter-status");
   if (status) {
+    const model = (data && data.model) || {};
+    const warn = model.usable === false
+      ? '<div class="daughter-model-warn">⚠ 没有接入可用的模型'
+        + (model.detail ? "（" + escapeHtml(model.detail) + "）" : "")
+        + "，她现在不会说话。请先在「⚙️ 模型配置」里添加模型。</div>"
+      : "";
     if (st.active) {
-      status.innerHTML = "当前状态：<b>在运行</b>（" + escapeHtml(daughterFmtTime(st.since)) + " 开始"
+      status.innerHTML = warn + "当前状态：<b>在运行</b>（" + escapeHtml(daughterFmtTime(st.since)) + " 开始"
         + (st.last_spoke_ts ? "，上次开口 " + escapeHtml(daughterFmtTime(st.last_spoke_ts)) : "") + "）";
     } else {
-      status.innerHTML = "当前状态：<b>静默</b>（说启动词后进入运行态，下一轮对话开始找机会插话）";
+      status.innerHTML = warn + "当前状态：<b>静默</b>（说启动词她就当场开口，之后主人直接叫她的名字，她会立刻接话）";
     }
   }
 }
@@ -2438,6 +2522,7 @@ async function loadDaughterPage() {
   });
   if (!data) { $("daughter-status").textContent = ""; return; }
   fillDaughterPage(data);
+  loadDaughterMemory();
 }
 
 function readDaughterForm() {
@@ -2472,6 +2557,150 @@ async function daughterForceExit() {
   if (!data) { $("daughter-save-msg").textContent = ""; return; }
   fillDaughterPage(data);
   $("daughter-save-msg").textContent = "已让她离场（静默）";
+}
+
+// ── 女儿五维记忆：事实 / 反思 / 人格 / 最近台词（整理只人手触发） ──
+let daughterMemoryPoll = null;
+
+function daughterMemoryFmtDay(day) {
+  const parts = String(day || "").split("-");
+  return parts.length >= 3 ? (parts[1] + "-" + parts[2]) : String(day || "");
+}
+
+function daughterMemoryRow(item, layer, meta) {
+  return '<div class="daughter-memory-row">'
+    + '<span class="text">' + escapeHtml(item.text) + '</span>'
+    + (meta ? '<span class="meta">' + escapeHtml(meta) + '</span>' : '')
+    + '<button class="ghost" data-layer="' + escapeHtml(layer) + '" data-id="' + escapeHtml(item.id) + '">删</button>'
+    + '</div>';
+}
+
+function renderDaughterMemory(data) {
+  const counts = (data && data.counts) || {};
+  $("daughter-memory-counts").textContent = "事实 " + (counts.facts || 0)
+    + " · 反思 " + (counts.reflections || 0)
+    + " · 人格 " + (counts.persona || 0)
+    + " · 手写 " + (counts.manual || 0)
+    + " · 最近 " + (counts.recent || 0);
+  const box = $("daughter-memory-layers");
+  if (!data || !data.enabled) {
+    box.innerHTML = '<div class="daughter-memory-empty">女儿功能已关闭。</div>';
+    return;
+  }
+  const section = (title, rows, empty) => '<div class="layer-title">' + title + '</div>'
+    + (rows.length ? rows.join("") : '<div class="daughter-memory-empty">' + empty + '</div>');
+  const personaRows = (data.persona || []).map(
+    (item) => daughterMemoryRow(item, "persona", daughterMemoryFmtDay(item.day))
+  );
+  const reflectionRows = (data.reflections || []).map((item) => {
+    const meta = [daughterMemoryFmtDay(item.day)];
+    if (Number(item.reinforcement || 0) > 0) meta.push("强化 " + Number(item.reinforcement).toFixed(1));
+    if (item.promoted) meta.push("已晋升");
+    return daughterMemoryRow(item, "reflections", meta.filter(Boolean).join(" · "));
+  });
+  const factRows = (data.facts || []).map((item) => {
+    const meta = [daughterMemoryFmtDay(item.day), "重要度 " + (item.importance || 3)];
+    if (item.absorbed) meta.push("已吸收");
+    return daughterMemoryRow(item, "facts", meta.filter(Boolean).join(" · "));
+  });
+  const recentRows = (data.recent || []).slice().reverse().slice(0, 6).map(
+    (item) => '<div class="daughter-memory-row"><span class="text">' + escapeHtml(item.text)
+      + '</span><span class="meta">' + escapeHtml(item.speaker || "") + '</span></div>'
+  );
+  box.innerHTML = section("人格（模型晋升）", personaRows, "还没有；稳定的反思会被规则晋升到这里")
+    + section("反思", reflectionRows, "还没有")
+    + section("事实", factRows, "还没有；点「一键整理」从最近对话里抽")
+    + section("最近台词", recentRows, "她还没说过话");
+}
+
+function daughterTidySummary(job) {
+  if (!job || job.running) return "";
+  if (job.error) return "整理失败：" + job.error;
+  const bits = [];
+  if (job.facts_added) bits.push("事实 +" + job.facts_added);
+  if (job.reflections_added) bits.push("反思 +" + job.reflections_added);
+  if (job.promoted) bits.push("晋升 " + job.promoted);
+  if (job.archived) bits.push("归档 " + job.archived);
+  return "整理完成：" + (bits.length ? bits.join("，") : "这次没有新增记忆");
+}
+
+async function loadDaughterMemory() {
+  let data = null;
+  try {
+    data = await callEntry("daughter_memory_list", {});
+  } catch (error) {
+    $("daughter-memory-msg").textContent = "读取记忆失败：" + error.message;
+    return null;
+  }
+  renderDaughterMemory(data);
+  const job = (data && data.job) || {};
+  if (job.running) {
+    const phase = { facts: "抽取事实", reflections: "合成反思", promote: "晋升与归档" }[job.phase] || "整理";
+    $("daughter-memory-msg").textContent = "正在" + phase + "…";
+    scheduleDaughterMemoryPoll();
+  } else if (job.finished_at) {
+    $("daughter-memory-msg").textContent = daughterTidySummary(job);
+  }
+  return data;
+}
+
+function scheduleDaughterMemoryPoll() {
+  if (daughterMemoryPoll) return;
+  let ticks = 0;
+  daughterMemoryPoll = setInterval(async () => {
+    ticks += 1;
+    let data = null;
+    try {
+      data = await callEntry("daughter_memory_list", {});
+    } catch (error) {
+      data = null;
+    }
+    if (data) {
+      renderDaughterMemory(data);
+      const job = data.job || {};
+      if (job.running) {
+        const phase = { facts: "抽取事实", reflections: "合成反思", promote: "晋升与归档" }[job.phase] || "整理";
+        $("daughter-memory-msg").textContent = "正在" + phase + "…";
+      }
+    }
+    const running = Boolean(data && data.job && data.job.running);
+    if (!running || ticks >= 150) {
+      clearInterval(daughterMemoryPoll);
+      daughterMemoryPoll = null;
+      if (ticks >= 150) {
+        $("daughter-memory-msg").textContent = "整理还在后台继续，稍后重新打开可看结果";
+      } else if (data && data.job) {
+        $("daughter-memory-msg").textContent = daughterTidySummary(data.job);
+      }
+    }
+  }, 2000);
+}
+
+async function tidyDaughterMemory() {
+  $("daughter-memory-msg").textContent = "正在启动整理…";
+  const started = await guard("启动整理", () => callEntry("daughter_memory_tidy", {}));
+  if (!started) { $("daughter-memory-msg").textContent = ""; return; }
+  if (!started.started) {
+    const reasons = {
+      disabled: "女儿功能已关闭",
+      already_running: "已经在整理中",
+      no_llm: "没有可用的模型端点",
+    };
+    $("daughter-memory-msg").textContent = reasons[started.reason] || "没能开始整理";
+    if (started.reason === "already_running") scheduleDaughterMemoryPoll();
+    return;
+  }
+  $("daughter-memory-msg").textContent = "正在整理…";
+  scheduleDaughterMemoryPoll();
+}
+
+async function deleteDaughterMemory(layer, entryId) {
+  const ok = await confirmDialog("删除记忆", "删掉这条记忆？", "删除");
+  if (!ok) return;
+  const data = await guard("删除记忆", () => callEntry("daughter_memory_delete", { layer, entry_id: entryId }));
+  if (!data) return;
+  renderDaughterMemory(data);
+  $("daughter-memory-msg").textContent = "已删除";
 }
 
 // 某一章的图片弹窗：既能看这一章的全部照片，也能继续上传
@@ -2965,6 +3194,62 @@ function openScreeningMini() {
   }
   try { win.focus(); } catch (error) { /* ignore */ }
 }
+
+// ── 模型用量（嵌在「模型配置」弹窗里：按天记费用）──────────────
+function todayKey() {
+  const now = new Date();
+  const pad = (n) => String(n).padStart(2, "0");
+  return now.getFullYear() + "-" + pad(now.getMonth() + 1) + "-" + pad(now.getDate());
+}
+
+async function loadUsage() {
+  const data = await guard("读取模型用量", () => callEntry("llm_usage", { days: 30 }));
+  if (!data) return;
+  const totals = data.totals || {};
+  const prices = data.prices || {};
+  const days = data.by_day || [];
+  const today = days.find((row) => row.day === todayKey()) || { calls: 0, cost_cny: 0 };
+  $("usage-meta").textContent =
+    "最近 " + data.days + " 天 · 单价：命中 ¥" + prices.cache_hit + "/M · 未命中 ¥" +
+    prices.cache_miss + "/M · 输出 ¥" + prices.output + "/M";
+  $("usage-totals").textContent =
+    "今日 ¥" + Number(today.cost_cny || 0).toFixed(4) + "（" + today.calls + " 次）· 合计 " +
+    (totals.calls || 0) + " 次（失败 " + (totals.failed || 0) + "）· 约 ¥" +
+    Number(totals.cost_cny || 0).toFixed(4);
+  const rows = $("usage-rows");
+  rows.innerHTML = "";
+  if (!days.length) {
+    rows.innerHTML = '<tr><td colspan="5" class="muted">最近还没有模型调用记录。</td></tr>';
+  }
+  for (const row of days) {
+    const tr = document.createElement("tr");
+    for (const value of [
+      row.day,
+      row.calls + (row.failed ? "（失败 " + row.failed + "）" : ""),
+      row.prompt_tokens + (row.cached_tokens ? "（命中 " + row.cached_tokens + "）" : ""),
+      row.completion_tokens,
+      Number(row.cost_cny || 0).toFixed(4),
+    ]) {
+      const cell = document.createElement("td");
+      cell.textContent = String(value);
+      tr.appendChild(cell);
+    }
+    rows.appendChild(tr);
+  }
+  const recent = $("usage-recent");
+  recent.innerHTML = "";
+  for (const item of data.recent || []) {
+    const li = document.createElement("li");
+    if (!item.ok) li.className = "muted";
+    li.textContent =
+      item.time + " · " + (item.task || "-") + " · " + (item.day || "") +
+      " · 入 " + item.prompt_tokens + "（命中 " + item.cached_tokens + "）/ 出 " +
+      item.completion_tokens + " · " + item.ms + "ms · ¥" +
+      Number(item.cost_cny || 0).toFixed(4);
+    recent.appendChild(li);
+  }
+}
+$("btn-usage-refresh").onclick = loadUsage;
 
 function openTab(tab) {
   state.tab = tab;
@@ -3481,13 +3766,26 @@ $("btn-toolcalls-close").onclick = () => { $("toolcalls-overlay").hidden = true;
 $("toolcalls-overlay").onclick = (event) => {
   if (event.target === $("toolcalls-overlay")) $("toolcalls-overlay").hidden = true;
 };
+function closeDaughterOverlay() {
+  $("daughter-overlay").hidden = true;
+  if (daughterMemoryPoll) {
+    clearInterval(daughterMemoryPoll);
+    daughterMemoryPoll = null;
+  }
+}
 $("btn-daughter").onclick = loadDaughterPage;
-$("btn-daughter-close").onclick = () => { $("daughter-overlay").hidden = true; };
-$("btn-daughter-cancel").onclick = () => { $("daughter-overlay").hidden = true; };
+$("btn-daughter-close").onclick = closeDaughterOverlay;
+$("btn-daughter-cancel").onclick = closeDaughterOverlay;
 $("btn-daughter-save").onclick = saveDaughterPage;
 $("btn-daughter-exit").onclick = daughterForceExit;
+$("btn-daughter-tidy").onclick = tidyDaughterMemory;
+$("daughter-memory-layers").onclick = (event) => {
+  const btn = event.target.closest("button[data-layer][data-id]");
+  if (!btn) return;
+  deleteDaughterMemory(btn.dataset.layer, btn.dataset.id);
+};
 $("daughter-overlay").onclick = (event) => {
-  if (event.target === $("daughter-overlay")) $("daughter-overlay").hidden = true;
+  if (event.target === $("daughter-overlay")) closeDaughterOverlay();
 };
 $("btn-gallery-close").onclick = () => { $("gallery-overlay").hidden = true; };
 $("btn-gallery-upload").onclick = () => {
@@ -3621,6 +3919,7 @@ async function openModels() {
   for (const m of data.models || []) {
     addModelRow(m, m.id === data.active);
   }
+  loadUsage();
 }
 
 $("btn-models").onclick = openModels;

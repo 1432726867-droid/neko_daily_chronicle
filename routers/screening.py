@@ -646,6 +646,7 @@ class ScreeningRouter(PluginRouter):
         if error:
             return Err(SdkError(error))
         plugin = self.main_plugin
+        plugin._allow_manual_llm()
         day = self._day(date)
         turns = await self._turns(day)
         total = len(turns)

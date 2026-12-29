@@ -12,17 +12,20 @@
 
 | 路径 | 原因 |
 | --- | --- |
-| `__init__.py`（约 6.5k 行） | 先 Grep/`symbols.py` 定位方法，再按行号局部读，禁止整文件加载 |
-| `static/index.html`（约 3.7k 行） | 单文件内联 CSS+JS；CSS 1–471 行与业务无关，JS 按 `// ── 段名` 跳读 |
+| `__init__.py`（约 8.7k 行） | 先 Grep/`symbols.py` 定位方法，再按行号局部读，禁止整文件加载 |
+| `static/index.html`（约 4.2k 行） | 单文件内联 CSS+JS；CSS 1–614 行与业务无关，JS 按 `// ── 段名` 跳读 |
 | `DEVELOPER.md` / `README.md` | 面向人的说明与 CHANGELOG，定位代码时不需要读 |
 | `config.schema.json` | 只按字段名 Grep，不要通读 |
 | `vendor/` `.codegraph/` `__pycache__/` `.tmp-tests/` `.pytest_cache/` | 运行时兜底与可重建产物 |
 
 ## 改完必须做的事
 
+插件还在频繁迭代：**日常改动只做简单测试，不跑全流程**。默认 `python -m py_compile <改过的文件>`，
+或跑相关单测 `python -m unittest tests.test_xxx`；只有在**上架/发布流程**里才跑下面这套全量。
+
 ```powershell
-python tools/check_plugin.py             # 清单/入口/资源/全部文件可编译
-python -m unittest discover -s tests -t .  # 单元 + 入口冒烟（只能用 unittest，pytest 会因缺宿主 SDK 失败）
+python tools/check_plugin.py             # 清单/入口/资源/全部文件可编译（改了 plugin.toml/入口/资源时跑）
+python -m unittest discover -s tests -t .  # 全量单测（发布前跑；只能用 unittest，pytest 会因缺宿主 SDK 失败）
 ```
 
 - 改了功能：同步 `KNOWLEDGE.md` §3（用用户会说的话当关键词）与该文件的规模描述。

@@ -118,6 +118,7 @@ class ConfigRouter(PluginRouter):
         metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
     async def entry_check_llm(self, **_):
+        self.main_plugin._allow_manual_llm()
         self.main_plugin._refresh_llm()
         result = await self.main_plugin._probe_llm()
         return Ok(result)
@@ -301,6 +302,10 @@ class ConfigRouter(PluginRouter):
         if not changed:
             return Ok({"saved": True, "changed": [], "warnings": []})
         merged = {**base, "chronicle": section}
+        # 宿主把本次保存写成根级扁平键（"chronicle.x"）；from_mapping 读配置时扁平键优先，
+        # 这里同步刷新内存里的那份，避免「刚保存的值被上一次的扁平键盖回去」。
+        for key in changed:
+            merged[f"chronicle.{key}"] = section[key]
         parsed = config_mod.ChronicleConfig.from_mapping(merged)
         # 只关心本次提交字段的非法值；其它历史遗留警告不回灌给用户。
         # 文本字段被清空是合法的（表示回落默认值），不算非法。

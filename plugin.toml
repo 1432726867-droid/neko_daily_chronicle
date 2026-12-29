@@ -21,9 +21,14 @@ keywords = [
     "日記",
     "일기",
 ]
-version = "0.3.1"
+version = "0.3.2"
 type = "plugin"
 entry = "plugin.plugins.neko_daily_chronicle:NekoDailyChroniclePlugin"
+# 纯监听/集成插件：整插件不参与 Agent 分派（宿主 registry 读的就是这个键）。
+# 给猫娘的能力已由 @llm_tool chronicle 覆盖，不靠 Agent 自动路由；关掉后
+# 关键词（对话/记录/日记…）不会再把普通聊天送进「事后检查」，也就不会再冒出
+# 「任务已完成，请汇报」。浏览页 action:call、其它插件调用、工具调用都不受影响。
+passive = true
 
 [plugin.author]
 name = "随遇"
@@ -143,6 +148,11 @@ llm_timeout_seconds = 150.0
 # 模型请求失败后的重试次数上限（含第一次尝试），默认 3 次
 llm_retry_attempts = 3
 llm_temperature = 0.4
+# 模型单价（元 / 百万 token）：缓存命中输入 / 未命中输入 / 输出。
+# 只用于浏览页「模型用量」的花费估算，换供应商时改这三项即可
+price_cache_hit = 0.5
+price_cache_miss = 4.0
+price_output = 12.0
 
 # 模型端点/密钥统一在浏览页「模型配置」按钮里维护；不配置时自动复用宿主模型槽位。
 

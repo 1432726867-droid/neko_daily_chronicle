@@ -11,6 +11,7 @@ import unittest
 from unittest import mock
 
 from chronicle import daughter as d
+from chronicle import daughter_memory as dm
 from chronicle.models import Turn
 from tests.test_entry_smoke import PLUGIN_MODULE, _FakeCtx, make_temp_dir
 
@@ -91,6 +92,8 @@ class DaughterModuleTests(unittest.TestCase):
         self.assertIn("哥哥", system)
         self.assertIn("黄豆粉", system)
         self.assertNotIn("{master}", system)
+        # 输出约束写进稳定前缀（system），而不是每轮都变的「此刻」里
+        self.assertIn("一次只说一句", system)
 
     def test_build_prompt_has_memory_and_context(self):
         card = d.DaughterCard()
@@ -98,7 +101,6 @@ class DaughterModuleTests(unittest.TestCase):
             card,
             ["爸爸最近在学 ESP32"],
             ["哥哥：我回来啦", "黄豆粉：欢迎回家～"],
-            kind="interject",
             master_name="哥哥",
             catgirl_name="黄豆粉",
             now_ts=time.time(),
@@ -107,6 +109,139 @@ class DaughterModuleTests(unittest.TestCase):
         self.assertIn("爸爸最近在学 ESP32", prompt)
         self.assertIn("哥哥：我回来啦", prompt)
         self.assertIn("凑过来", prompt)
+        # 「稳定 → 追加 → 变化」：记忆在最前、此刻在最后，前缀缓存才吃得到
+        self.assertLess(prompt.index("你记得的事"), prompt.index("哥哥：我回来啦"))
+        self.assertGreater(prompt.index("【此刻】"), prompt.index("哥哥：我回来啦"))
+
+    def test_build_prompt_skips_duplicate_focus(self):
+        """流水里已经有这一轮，就别再塞一遍【刚刚这一轮】（重复 token 也破坏缓存）。"""
+
+        card = d.DaughterCard()
+        prompt = d.build_prompt(
+            card,
+            [],
+            ["哥哥：我回来啦"],
+            master_name="哥哥",
+            focus=[("哥哥", "我回来啦")],
+            now_ts=time.time(),
+        )
+        self.assertNotIn("【刚刚这一轮】", prompt)
+        # 流水还没写进去时才补一刀
+        prompt2 = d.build_prompt(
+            card,
+            [],
+            ["哥哥：我回来啦"],
+            master_name="哥哥",
+            focus=[("黄豆粉", "欢迎回家～")],
+            now_ts=time.time(),
+        )
+        self.assertIn("【刚刚这一轮】", prompt2)
+        self.assertIn("黄豆粉：欢迎回家～", prompt2)
+
+    def test_trim_transcript_drops_from_front(self):
+        lines = ["a" * 10, "b" * 10, "c" * 10]
+        self.assertEqual(d.trim_transcript(lines, max_lines=2), ["b" * 10, "c" * 10])
+        kept = d.trim_transcript(lines, max_lines=0, max_chars=25)
+        self.assertEqual(kept[-1], "c" * 10)
+        self.assertLessEqual(len(kept), 2)
+
+    def test_greet_and_leave_lines_are_templates(self):
+        card = d.DaughterCard()
+        self.assertTrue(d.greet_line(card, now_ts=time.time()))
+        self.assertEqual(d.leave_line(card), d.DEFAULT_LEAVE_FALLBACK)
+        self.assertEqual(d.greet_line(d.DaughterCard(greet_fallback="我来啦")), "我来啦")
+        # 直呼名字（点名）才立刻接话；泛指「女儿」不算点名
+        self.assertTrue(d.addressed_by_name("小满你在吗", card.name))
+        self.assertFalse(d.addressed_by_name("今天吃什么", card.name))
+        self.assertFalse(d.addressed_by_name("", card.name))
+
+
+class DaughterMemoryTests(unittest.TestCase):
+    """五维记忆纯逻辑：解析 / 去重 / 召回 / 晋升 / 衰减 / 删除。"""
+
+    def setUp(self):
+        self.root = make_temp_dir()
+        self.addCleanup(lambda: shutil.rmtree(self.root, ignore_errors=True))
+
+    def test_parse_facts_strips_bullets_and_importance(self):
+        text = "- 爸爸最近在学 ESP32（重要性：4）\n- 姐姐答应周末带我去公园\n- 无\n- 太短"
+        facts = dm.parse_facts(text)
+        self.assertEqual([item["text"] for item in facts], ["爸爸最近在学 ESP32", "姐姐答应周末带我去公园"])
+        self.assertEqual(facts[0]["importance"], 4)
+        self.assertEqual(facts[1]["importance"], 3)
+
+    def test_merge_facts_dedupes_and_bumps_importance(self):
+        dm.merge_facts(self.root, [{"text": "爸爸喜欢喝乌龙茶", "importance": 2}])
+        added = dm.merge_facts(self.root, [{"text": "爸爸喜欢喝乌龙茶。", "importance": 5}])
+        self.assertEqual(added, 0)
+        facts = dm.load_facts(self.root)
+        self.assertEqual(len(facts), 1)
+        self.assertEqual(facts[0]["importance"], 5)
+
+    def test_build_recall_prefers_relevant_evidence(self):
+        dm.save_facts(
+            self.root,
+            [
+                {"id": "f1", "text": "爸爸最近在学 ESP32", "importance": 4, "created_at": time.time(), "day": "2026-12-20"},
+                {"id": "f2", "text": "姐姐喜欢吃草莓", "importance": 3, "created_at": time.time(), "day": "2026-12-20"},
+                {"id": "f3", "text": "周末一起去公园", "importance": 3, "created_at": time.time(), "day": "2026-12-20"},
+            ],
+        )
+        lines = dm.build_recall(self.root, "ESP32 学得怎么样", persona_limit=1, evidence_limit=2)
+        self.assertIn("爸爸最近在学 ESP32", lines)
+        self.assertLessEqual(len(lines), 3)
+
+    def test_promote_requires_three_distinct_days(self):
+        dm.save_facts(
+            self.root,
+            [
+                {"id": f"f{i}", "text": f"爸爸晚上学习第{i}天", "importance": 3, "created_at": time.time(), "day": f"2026-12-0{i + 1}"}
+                for i in range(3)
+            ],
+        )
+        dm.save_reflections(
+            self.root,
+            [
+                {
+                    "id": "r1",
+                    "text": "爸爸有晚上学习的习惯",
+                    "source_fact_ids": ["f0", "f1", "f2"],
+                    "created_at": time.time(),
+                    "day": "2026-12-03",
+                    "reinforcement": 0.0,
+                    "promoted": False,
+                }
+            ],
+        )
+        self.assertEqual(dm.promote_reflections(self.root), 1)
+        self.assertTrue(dm.load_reflections(self.root)[0]["promoted"])
+        self.assertEqual(len(dm.load_persona(self.root)), 1)
+
+    def test_decay_archives_old_low_importance_fact(self):
+        dm.save_facts(
+            self.root,
+            [
+                {
+                    "id": "fact-old",
+                    "text": "很久以前的一件小事",
+                    "importance": 1,
+                    "created_at": time.time() - 86400 * 200,
+                    "day": "2026-01-01",
+                }
+            ],
+        )
+        self.assertEqual(dm.decay(self.root), 1)
+        self.assertEqual(dm.load_facts(self.root), [])
+        self.assertTrue(dm.load_archive(self.root))
+
+    def test_delete_entry_and_recent_cap(self):
+        dm.merge_facts(self.root, [{"text": "爸爸喜欢喝乌龙茶", "importance": 4}])
+        fact_id = dm.load_facts(self.root)[0]["id"]
+        self.assertTrue(dm.delete_entry(self.root, "facts", fact_id))
+        self.assertFalse(dm.delete_entry(self.root, "facts", fact_id))
+        for i in range(dm.RECENT_LIMIT + 5):
+            dm.append_recent(self.root, "小满", f"第 {i} 句台词")
+        self.assertEqual(len(dm.load_recent(self.root)), dm.RECENT_LIMIT)
 
 
 class DaughterPluginFlowTests(unittest.TestCase):
@@ -163,33 +298,66 @@ class DaughterPluginFlowTests(unittest.TestCase):
             self.assertEqual(self._say("今天好累，女儿回来啦"), {"start": "女儿回来啦"})
             self.assertTrue(self.plugin._daughter_state.active)
             self.assertTrue(self.plugin._daughter_state.since > 0)
-            # 启动词说完不当场出声
-            self.assertEqual(spawned, [])
+            # 启动词当场开口（greet）：不留空窗让猫娘自己演一个女儿出来
+            self.assertEqual(spawned, ["greet"])
             # 已在场时重复说启动词：不改状态、不当轮开口
             self.assertEqual(self._say("女儿回来啦，女儿来啦")["ignored"], "already_active")
-            self.assertEqual(spawned, [])
+            self.assertEqual(spawned, ["greet"])
             # 退出词：离场并发起一句离场的话
             self.assertEqual(self._say("好了女儿去玩吧"), {"exit": "女儿去玩吧"})
             self.assertFalse(self.plugin._daughter_state.active)
-            self.assertEqual(spawned, ["leave"])
+            self.assertEqual(spawned, ["greet", "leave"])
 
     def test_active_turn_schedules_one_interjection_with_cooldown(self):
         self._boot()
         spawned = []
         with mock.patch.object(self.plugin, "_daughter_spawn", side_effect=lambda k, t, s, *rest: spawned.append((k, t, s))):
             self._say("女儿出来玩")
+            self.plugin._daughter_pending = None  # 模拟 greet 已经生成完
             res = self._say("今天晚饭吃什么")
             self.assertEqual(res, {"interject": True})
-            self.assertEqual([k for k, _, _ in spawned], ["interject"])
+            self.assertEqual([k for k, _, _ in spawned], ["greet", "interject"])
+            self.plugin._daughter_pending = None  # 模拟刚才那句也已经生成完
             self.plugin._daughter_state.last_spoke_ts = time.time()
             self.assertEqual(self._say("我想吃面"), {"cooldown": True})
-            self.assertEqual(len(spawned), 1)
+            self.assertEqual(len(spawned), 2)
+
+    def test_handoff_notice_sent_once_per_activation(self):
+        self._boot()
+        self.plugin.llm_endpoint = mock.Mock()  # 有可用端点才会约定「等她说话」
+        with (
+            mock.patch.object(self.plugin, "_daughter_spawn"),
+            mock.patch.object(self.plugin, "_push_message_compat", return_value={"submitted": True}) as push,
+        ):
+            self._say("女儿回来啦")
+            self._say("女儿回来啦")  # 重复启动词不重复发
+            handoffs = [
+                call for call in push.call_args_list
+                if "上场说明" in str(call.kwargs.get("parts"))
+            ]
+            self.assertEqual(len(handoffs), 1)
+            kwargs = handoffs[0].kwargs
+            # 静默入库：用户看不到、猫娘下一轮说话时作为上下文，不额外触发回一轮
+            self.assertEqual(kwargs["visibility"], [])
+            self.assertEqual(kwargs["ai_behavior"], "read")
+            text = kwargs["parts"][0]["text"]
+            self.assertIn("先等", text)
+            self.assertIn(d.DEFAULT_NAME, text)
+            # 离场后重新上场：再来一条
+            self._say("女儿去玩吧")
+            self._say("女儿回来啦")
+        handoffs = [
+            call for call in push.call_args_list
+            if "上场说明" in str(call.kwargs.get("parts"))
+        ]
+        self.assertEqual(len(handoffs), 2)
 
     def test_pending_kept_within_three_rounds_then_replaced(self):
         self._boot()
         spawned = []
         with mock.patch.object(self.plugin, "_daughter_spawn", side_effect=lambda k, t, s, *r: spawned.append((k, t, s))):
             self._say("女儿回来啦")
+            self.plugin._daughter_pending = None  # 模拟 greet 已经生成完
             self.plugin._turn_seq = 1
             self.assertEqual(self._say("第一句"), {"interject": True})
             self.plugin._turn_seq = 2
@@ -198,12 +366,25 @@ class DaughterPluginFlowTests(unittest.TestCase):
             self.assertEqual(self._say("第三句"), {"pending": True})
             self.plugin._turn_seq = 4  # 距第一次调度已过 3 轮，旧生成作废，重新开一次
             self.assertEqual(self._say("第四句"), {"interject": True})
-            self.assertEqual(len(spawned), 2)
+            self.assertEqual(len(spawned), 3)
+
+    def test_call_by_name_skips_cooldown(self):
+        self._boot()
+        spawned = []
+        with mock.patch.object(self.plugin, "_daughter_spawn", side_effect=lambda k, t, s, *r: spawned.append(k)):
+            self._say("女儿回来啦")
+            self.plugin._daughter_pending = None  # 模拟 greet 已经生成完
+            # 刚说过一句还在冷却：普通消息被冷却挡住，点名她则立刻接
+            self.plugin._daughter_state.last_spoke_ts = time.time()
+            self.assertEqual(self._say("今天吃什么好呢"), {"cooldown": True})
+            self.assertEqual(self._say(f"{d.DEFAULT_NAME}你在吗"), {"interject": "called"})
+            self.assertEqual(spawned, ["greet", "interject"])
 
     def test_new_user_message_invalidates_old_token(self):
         self._boot()
         with mock.patch.object(self.plugin, "_daughter_spawn"):
             self._say("女儿回来啦")
+            self.plugin._daughter_pending = None  # 模拟 greet 已经生成完
             self.plugin._turn_seq = 1
             self._say("第一句")
             token_after_first = self.plugin._daughter_token
@@ -216,11 +397,15 @@ class DaughterPluginFlowTests(unittest.TestCase):
         with mock.patch.object(self.plugin, "_daughter_spawn"):
             self._say("女儿回来啦")
         self.assertTrue(self.plugin._daughter_state.active)
+        # 模拟「运行态已经很久（超过 1 小时）才重载」：运行态要保住，计时从重载重新算
+        self.plugin._daughter_state.since = time.time() - d.AUTO_EXIT_SECONDS - 600
+        self.plugin._daughter_save_state_locked()
         # 模拟重载：新实例读同一个数据目录，不应在启动时出声
         plugin2 = PLUGIN_MODULE.NekoDailyChroniclePlugin(self.ctx)
         with mock.patch.object(plugin2, "_daughter_spawn") as spawn2:
             self._boot(ctx=self.ctx, plugin=plugin2)
             self.assertTrue(plugin2._daughter_state.active)
+            self.assertGreater(plugin2._daughter_state.since, time.time() - 60)
             spawn2.assert_not_called()
 
     def test_auto_exit_after_one_hour_and_cat_sleep(self):
@@ -253,6 +438,8 @@ class DaughterPluginFlowTests(unittest.TestCase):
             self._say("女儿回来啦")
         self.plugin._daughter_state.active = True
         self.plugin._daughter_state.last_spoke_ts = 0.0
+        # 模型总闸默认只在 18-21 点放行；单测固定在"手动放行"里，避免按运行时刻时好时坏
+        self.plugin._manual_llm_until = time.time() + 600
         token = self.plugin._daughter_token
         fake = mock.Mock()
         fake.describe.return_value = {"model": "x"}
@@ -262,13 +449,75 @@ class DaughterPluginFlowTests(unittest.TestCase):
             mock.patch.object(self.plugin, "_push_message_compat", return_value={"submitted": True}) as push,
         ):
             self.plugin._daughter_worker("interject", token, self.plugin._turn_seq)
-        push.assert_called_once()
-        kwargs = push.call_args.kwargs
+        # 第一发是女儿台词，之后可能跟一条给猫娘的边界提示（同一入口）
+        push.assert_called()
+        kwargs = push.call_args_list[0].kwargs
         self.assertEqual(kwargs["visibility"], ["chat"])
         self.assertEqual(kwargs["ai_behavior"], "respond")
         self.assertEqual(kwargs["parts"][0]["text"], "小满：爸爸你回来啦！")
         today_texts = [t.text for t in self.plugin.store.load_turns(time.strftime("%Y-%m-%d"))]
         self.assertIn("爸爸你回来啦！", today_texts)
+
+    def test_focus_lines_carry_master_and_catgirl(self):
+        self._boot()
+        anchor = time.time() - 2
+        self.plugin.store.append_turns(
+            [
+                Turn(
+                    ts=anchor + 0.8,
+                    text="小满今天可乖了，还帮我拿了拖鞋",
+                    role="assistant",
+                    speaker="ai",
+                    source="host",
+                )
+            ]
+        )
+        focus = self.plugin._daughter_focus_lines(anchor, "小满，今天乖不乖呀")
+        self.assertEqual(len(focus), 2)
+        self.assertEqual(focus[0], (self.plugin.cfg.master_name, "小满，今天乖不乖呀"))
+        self.assertEqual(focus[1][0], self.plugin.cfg.catgirl_name)
+        self.assertIn("拖鞋", focus[1][1])
+
+    def test_worker_prompt_includes_current_turn(self):
+        """猫娘先回、女儿再接：主人的话和猫娘刚回的话都要进女儿上下文。"""
+
+        self._boot()
+        anchor = time.time() - 2
+        self.plugin.store.append_turns(
+            [
+                Turn(
+                    ts=anchor + 0.8,
+                    text="我买了草莓蛋糕回来哦",
+                    role="assistant",
+                    speaker="ai",
+                    source="host",
+                )
+            ]
+        )
+        with mock.patch.object(self.plugin, "_daughter_spawn"):
+            self._say("女儿回来啦")
+        self.plugin._daughter_state.active = True
+        self.plugin._manual_llm_until = time.time() + 600
+        token = self.plugin._daughter_token
+        captured = {}
+        fake = mock.Mock()
+        self.plugin.llm_endpoint = fake
+
+        def _fake_llm(endpoint, prompt, **kwargs):
+            captured["prompt"] = prompt
+            return "我也要吃蛋糕！", ""
+
+        with (
+            mock.patch.object(PLUGIN_MODULE.llm_mod, "chat_completion", side_effect=_fake_llm),
+            mock.patch.object(self.plugin, "_push_message_compat", return_value={"submitted": True}),
+        ):
+            self.plugin._daughter_worker(
+                "interject", token, self.plugin._turn_seq, anchor, "艾利你想吃蛋糕吗"
+            )
+        prompt = captured["prompt"]
+        self.assertIn("【刚刚这一轮】", prompt)
+        self.assertIn("艾利你想吃蛋糕吗", prompt)
+        self.assertIn("草莓蛋糕", prompt)
 
     def test_worker_discards_when_token_stale(self):
         self._boot()
@@ -276,6 +525,9 @@ class DaughterPluginFlowTests(unittest.TestCase):
             self._say("女儿回来啦")
         self.plugin._daughter_state.active = True
         self.plugin._daughter_state.last_spoke_ts = 0.0
+        # 同上：固定在"手动放行"里，别被 18-21 点窗口左右
+        self.plugin._manual_llm_until = time.time() + 600
+        self.plugin._daughter_pending = None  # 模拟 greet 已经生成完
         stale_token = self.plugin._daughter_token
         with mock.patch.object(self.plugin, "_daughter_spawn"):
             self._say("新话题")
@@ -317,6 +569,76 @@ class DaughterPluginFlowTests(unittest.TestCase):
         after = self.plugin.daughter_force_exit()
         self.assertFalse(after["state"]["active"])
         self.assertFalse(self.plugin._daughter_state.active)
+
+    def test_memory_payload_tidy_and_delete(self):
+        self._boot()
+        plugin = self.plugin
+        dm.merge_facts(self.data_root, [{"text": "爸爸喜欢喝乌龙茶", "importance": 4}])
+        payload = plugin.daughter_memory_payload()
+        self.assertTrue(payload["enabled"])
+        self.assertEqual(payload["counts"]["facts"], 1)
+        fact_id = payload["facts"][0]["id"]
+        after = plugin.daughter_memory_delete("facts", fact_id)
+        self.assertEqual(after["counts"]["facts"], 0)
+
+    def test_memory_tidy_worker_extracts_facts_and_reflections(self):
+        self._boot()
+        plugin = self.plugin
+        plugin.llm_endpoint = mock.Mock()
+        # 整理任务同样受 18-21 点总闸限制：固定手动放行，结果不随运行时刻变化
+        plugin._manual_llm_until = time.time() + 600
+        now = time.time()
+        plugin.store.append_turns(
+            [
+                Turn(ts=now, text="爸爸最近在学 ESP32", role="user", speaker=""),
+                Turn(ts=now, text="姐姐答应周末带我去公园", role="assistant", speaker="猫娘"),
+            ]
+        )
+        dm.merge_facts(
+            self.data_root,
+            [
+                {"text": "爸爸周一加班到很晚", "importance": 3},
+                {"text": "姐姐周末带她去公园", "importance": 3},
+                {"text": "家里新买了草莓", "importance": 3},
+                {"text": "爸爸爱吃甜的", "importance": 3},
+                {"text": "姐姐在学做饭", "importance": 3},
+                {"text": "周末一起看电影", "importance": 3},
+            ],
+        )
+        replies = iter(
+            [
+                ("- 爸爸最近在学 ESP32（重要性：4）\n- 姐姐答应周末带我去公园", ""),
+                ("- 爸爸和姐姐都愿意陪她玩", ""),
+            ]
+        )
+        with mock.patch.object(
+            PLUGIN_MODULE.llm_mod, "chat_completion", side_effect=lambda *a, **k: next(replies)
+        ):
+            plugin._daughter_memory_tidy_worker()
+        self.assertFalse(plugin._daughter_tidy_job.get("running", False))
+        self.assertGreaterEqual(len(dm.load_facts(self.data_root)), 7)
+        self.assertGreaterEqual(len(dm.load_reflections(self.data_root)), 1)
+
+    def test_worker_recall_uses_manual_memory(self):
+        self._boot()
+        with mock.patch.object(self.plugin, "_daughter_spawn"):
+            self._say("女儿回来啦")
+        self.plugin._daughter_state.active = True
+        self.plugin._daughter_state.last_spoke_ts = 0.0
+        self.plugin.llm_endpoint = mock.Mock()
+        # 模型总闸固定为手动放行，避免测试结果随 18-21 点窗口变化
+        self.plugin._manual_llm_until = time.time() + 600
+        d.save_memory_text(self.data_root, "爸爸喜欢喝乌龙茶\n")
+        with (
+            mock.patch.object(
+                PLUGIN_MODULE.llm_mod, "chat_completion", return_value=("小满：好呀", "")
+            ) as call,
+            mock.patch.object(self.plugin, "_push_message_compat", return_value={"submitted": True}),
+        ):
+            self.plugin._daughter_worker(
+                "interject", self.plugin._daughter_token, self.plugin._turn_seq
+            )
+        self.assertIn("爸爸喜欢喝乌龙茶", call.call_args.args[1])
 
     def test_worker_timeout_stays_silent(self):
         self._boot()

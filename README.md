@@ -286,7 +286,7 @@ N.E.K.O 的插件 SDK **没有**"让宿主模型帮我生成一段文字"的接�
 ## 测试与自检
 
 ```bash
-# 单元测试 + 端到端冒烟测试（254 个，全部只用标准库）
+# 单元测试 + 端到端冒烟测试（352 个，全部只用标准库）
 python -m unittest discover -s tests -t . -v
 
 # i18n key 与代码引用是否对得上
@@ -347,12 +347,12 @@ python tools/make_demo.py
 * 说明页与**静态浏览页**都被宿主接受：`warnings` 为空，
   `ui-info` 报告 `has_ui: true`、`ui_path: /plugin/neko_daily_chronicle/ui/`（该地址返回 200，
   含勾选框与回忆录页签）；
-* 作者已改为「随遇」、版本 0.3.1（打包 `payload_hash_verified=True`）；
+* 作者已改为「随遇」、版本 0.3.2（打包 `payload_hash_verified=True`）；
 * 真实采集已经工作：`raw/2026-10-06.jsonl` 里双方对话都在（抓到过 267 句），
   当天章节自动生成到 `chapters/2026-10-06.md`，编号与读取接口口径一致；
 * **回忆录**：`toggle_memory`/`memories` 入口在真机验证通过（收藏/取消/越界报错）；
 * **立即生成日记**：`generate_diary` 生成 356 字的猫娘第一人称日记（本地引擎、≤400 字）；
-* 296 个测试在本地 Python 3.12 下全部通过（含用替身 SDK 跑通整条入口链路的冒烟测试）。
+* 352 个测试在本地 Python 3.12 下全部通过（含用替身 SDK 跑通整条入口链路的冒烟测试）。
 
 ### 消息总线的角色信息（重要）
 

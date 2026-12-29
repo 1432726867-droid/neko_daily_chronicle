@@ -1,4 +1,8 @@
-"""「女儿」小实验的浏览页入口：读取/保存资料卡与记忆、手动让她离场。"""
+"""「女儿」小实验的浏览页入口：资料卡/记忆、五维记忆整理、手动离场。
+
+女儿是可选模块：删除本文件、``chronicle/daughter.py``、``chronicle/daughter_memory.py``
+与 ``data/daughter/`` 即可整段摘除，不影响插件其余功能。
+"""
 
 from __future__ import annotations
 
@@ -99,3 +103,68 @@ class DaughterRouter(PluginRouter):
     async def entry_daughter_exit(self, **_):
         plugin = self.main_plugin
         return Ok(plugin.daughter_force_exit())
+
+    @plugin_entry(
+        id="daughter_memory_list",
+        name=tr("entries.daughterMemoryList.name", default="读取女儿五维记忆"),
+        description=tr(
+            "entries.daughterMemoryList.description",
+            default="返回女儿的事实、反思、人格与最近台词四层记忆，以及「一键整理」的进度。",
+        ),
+        llm_result_fields=["enabled", "facts", "reflections", "persona", "counts", "job"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
+    )
+    async def entry_daughter_memory_list(self, **_):
+        plugin = self.main_plugin
+        payload = await asyncio.to_thread(plugin.daughter_memory_payload)
+        return Ok(payload)
+
+    @plugin_entry(
+        id="daughter_memory_tidy",
+        name=tr("entries.daughterMemoryTidy.name", default="整理女儿记忆"),
+        description=tr(
+            "entries.daughterMemoryTidy.description",
+            default="后台把最近对话整理成事实与反思，并按规则晋升人格记忆；整个过程只在这一次点击时调用模型。",
+        ),
+        input_schema={"type": "object", "properties": {}},
+        llm_result_fields=["started", "reason", "job"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
+    )
+    async def entry_daughter_memory_tidy(self, **_):
+        plugin = self.main_plugin
+        plugin._allow_manual_llm()
+        payload = await asyncio.to_thread(plugin.daughter_memory_tidy_start)
+        return Ok(payload)
+
+    @plugin_entry(
+        id="daughter_memory_delete",
+        name=tr("entries.daughterMemoryDelete.name", default="删除女儿的一条记忆"),
+        description=tr(
+            "entries.daughterMemoryDelete.description",
+            default="删掉一条模型整理出的事实、反思或人格条目；手写记忆请在记忆框里改。",
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "layer": {
+                    "type": "string",
+                    "enum": ["facts", "reflections", "persona"],
+                    "description": tr("fields.daughterMemoryLayer", default="要删哪一层"),
+                },
+                "entry_id": {
+                    "type": "string",
+                    "description": tr("fields.daughterMemoryId", default="条目的 id"),
+                },
+            },
+            "required": ["layer", "entry_id"],
+        },
+        llm_result_fields=["enabled", "facts", "reflections", "persona", "counts"],
+        metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
+    )
+    async def entry_daughter_memory_delete(self, layer: str = "", entry_id: str = "", **_):
+        plugin = self.main_plugin
+        try:
+            payload = await asyncio.to_thread(plugin.daughter_memory_delete, layer, entry_id)
+        except Exception as exc:  # noqa: BLE001 - 删除失败把原因带回页面
+            return Err(SdkError(str(exc) or "删除失败"))
+        return Ok(payload)

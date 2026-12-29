@@ -131,6 +131,19 @@ class ConfigTests(unittest.TestCase):
         self.assertTrue(cfg.llm_configured())
         self.assertEqual(cfg.warnings, [])
 
+    def test_flat_root_keys_override_section(self):
+        # 宿主把配置页保存写成根级扁平键；段落里没有的新键（女儿开关）必须能读出来，
+        # 否则每次重载都会回落默认值。
+        cfg = config_mod.ChronicleConfig.from_mapping(
+            {
+                "chronicle": {"master_name": "主人", "daughter_enabled": False},
+                "chronicle.master_name": "哥哥",
+                "chronicle.daughter_enabled": True,
+            }
+        )
+        self.assertTrue(cfg.daughter_enabled)
+        self.assertEqual(cfg.master_name, "哥哥")
+
     def test_invalid_values_fall_back_with_warning(self):
         cfg = config_mod.ChronicleConfig.from_mapping(
             {

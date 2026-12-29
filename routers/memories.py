@@ -21,20 +21,6 @@ from ..chronicle import tasks as tasks_mod
 CARD_ATTEMPTS = 5  # 单日最多尝试 5 次；超时后重试，仍失败就跳过这一天
 CARD_TIMEOUT = 60.0  # 后台线程不受入口超时约束；实测该端点常在 30~40s 返回
 
-CARD_PROMPT = (
-    "下面是 {day} 的备忘录。请输出三段内容，用【】标记分段，不要输出其他解释。\n"
-    "第一段【备忘录】：原文整理，合并重复、去掉语气词，保留全部事实；\n"
-    "第二段【章节标题】：一行、8~16 字，能看出那天最特别的事，不要用「整理」「总结」这类词；\n"
-    "第三段【记忆卡】：最多 3 张，每张以「- 标题：」开头，后面跟这四行：\n"
-    "  - 标题：4~20 字，要带区分信息（人、地点、物件，或「第一次」「最后一次」）；\n"
-    "  - 时间：如「10 月 9 日上午」，只写备忘录里出现过的时间；\n"
-    "  - 地点：只写备忘录里明确出现的地点，没有就整行留空，不要编造；\n"
-    "  - 发生了什么：60~150 字，写清时间、地点、发生了什么、结果，不抒情、不加比喻；\n"
-    "  - 标签：1~3 个短词，用顿号分隔。\n"
-    "没有任何值得单独记住的事，就不输出【记忆卡】段。\n\n"
-    "备忘录：\n{memo}"
-)
-
 
 class MemoriesRouter(PluginRouter):
     """记忆卡的浏览、编辑与生成。"""
@@ -201,6 +187,7 @@ class MemoriesRouter(PluginRouter):
     ):
         if self.main_plugin.store is None:
             return Ok({"started": False, "reason": "not_ready"})
+        self.main_plugin._allow_manual_llm()
         job = getattr(self.main_plugin, "_cards_job", None) or {}
         if job.get("running"):
             return Ok({"started": False, "reason": "already_running", "running": True})
@@ -388,14 +375,21 @@ class MemoriesRouter(PluginRouter):
         if endpoint is None:
             return None
 
-        async def run() -> tuple[str, str, int]:
-            task = CARD_PROMPT.format(day=day, memo=memo_text)
+        # 素材与校验都按 diary_source 走同一条分支：memor 只认备忘录，transcript 只认对话。
+        material = ""
+        try:
+            material = plugin._day_branch_material(day, memo_text)
+        except Exception:  # noqa: BLE001 - 取不到素材就退回只用任务本身
             material = ""
-            try:
-                # 已结束的日期复用当天的共享素材包前缀，和日包任务命中同一份缓存
-                material = plugin._completed_day_material(day, memo_text)
-            except Exception:  # noqa: BLE001 - 取不到素材就退回只用备忘录
-                material = ""
+
+        async def run() -> tuple[str, str, int]:
+            # 和日包记忆卡共用同一个任务模板；素材按 diary_source 走当天唯一分支，
+            # 不再把备忘录和对话原话混在一起。
+            task = tasks_mod.cards_task(
+                day,
+                min_cards=max(1, int(getattr(plugin.cfg, "cards_daily_min", 1) or 1)),
+                max_cards=max(1, int(max_cards or 3)),
+            )
             prompt = (material + "\n" + task) if material else task
             text, reason, _ = await llm_mod.achat_completion_with_retry(
                 endpoint,
@@ -417,13 +411,13 @@ class MemoriesRouter(PluginRouter):
         if not text:
             plugin.logger.warning("生成记忆卡失败：{}（{}）", day, reason)
             return None
-        sections = mem_mod.parse_sections(text)
+        sections = tasks_mod.parse_cards(text or "")
         data = self._load()
         existing = data["cards"]
         cards = mem_mod.cards_from_sections(
             day,
             sections,
-            memo=memo_text,
+            memo=(material or memo_text),
             source_kind="chapter",
             existing=existing,
             max_cards=max(1, int(max_cards or 3)),
@@ -435,8 +429,6 @@ class MemoriesRouter(PluginRouter):
         path = self._card_path()
         for card in cards:
             mem_mod.save_card(path, card)
-        if sections.get("title"):
-            mem_mod.save_title_suggestion(path, day, sections["title"])
         return len(cards)
 
 

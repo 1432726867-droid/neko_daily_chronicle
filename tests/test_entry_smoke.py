@@ -337,7 +337,6 @@ class PluginSmokeTests(unittest.TestCase):
             "tool_list_days",
             "tool_note",
             "entry_cat_write_diary",
-            "_auto_tidy_memo",
             "_handle_love_diary_trigger",
         ):
             self.assertTrue(hasattr(self.plugin, name), f"缺少方法 {name}")
@@ -663,7 +662,7 @@ class PluginSmokeTests(unittest.TestCase):
         self.assertNotIn("list_days", names)
 
     def test_diary_intent_nudges_once(self):
-        """她说「要记进日记」却只停在嘴上时，叙白把动作和素材递过去。"""
+        """她说「要记进日记」却只停在嘴上时，叙白只提醒一句（可选自己写或叫叙白代笔）。"""
 
         self._boot()
         self.plugin.on_chat_message(text="我们去看油菜花吧", sender="主人")
@@ -673,13 +672,32 @@ class PluginSmokeTests(unittest.TestCase):
         self.assertTrue(result.value["diary_intent"]["diary_intent"])
         body = self.plugin.pushed[-1]["parts"][0]["text"]
         self.assertIn("write_diary", body)
-        self.assertIn("油菜花", body)
+        self.assertIn("帮我记", body)
+        # 提醒不再把最近原话塞进她的上下文
+        self.assertNotIn("油菜花", body)
         # 十分钟内重复说不再催
         again = self.plugin.on_chat_message(text="真的要记进日记啦", sender="猫娘")
         self.assertNotIn("diary_intent", again.value)
 
+    def test_diary_intent_no_material_any_more(self):
+        """提醒只说一句：素材不再递给模型（她的上下文里本来就有），代笔走她的口令。"""
+
+        self._boot()
+        self.plugin.on_chat_message(text="老婆快尝尝（把烫红的手藏到身后）", sender="主人")
+        self.plugin.on_chat_message(text="哥哥手怎么了？疼不疼喵？", sender="猫娘")
+        self.plugin.on_chat_message(text="奶茶杯太热，烫红了一点", sender="主人")
+        self.plugin.on_chat_message(text="笨蛋，下次一定要先喊我喵！", sender="猫娘")
+        result = self.plugin.on_chat_message(
+            text="我、我想把刚才我们说的话记进日记里！", sender="猫娘"
+        )
+        self.assertTrue(result.value["diary_intent"]["diary_intent"])
+        body = self.plugin.pushed[-1]["parts"][0]["text"]
+        self.assertIn("帮我记", body)
+        self.assertNotIn("奶茶杯太热", body)
+        self.assertNotIn("下次一定要先喊我", body)
+
     def test_diary_moment_hint_without_announcing(self):
-        """约定/誓言出现时，叙白只递一句「想写就直接写」，不要求她先宣告。"""
+        """约定/誓言出现时，叙白只递一句「想写就直接写 / 要代笔就说一声」。"""
 
         self._boot()
         self.plugin.on_chat_message(text="那哥哥要说话算话！", sender="主人")
@@ -689,7 +707,7 @@ class PluginSmokeTests(unittest.TestCase):
         self.assertIn("diary_moment", result.value)
         body = self.plugin.pushed[-1]["parts"][0]["text"]
         self.assertIn("write_diary", body)
-        self.assertIn("不用先问", body)
+        self.assertIn("帮我记", body)
         # 半小时内再出现同样的词不再催
         again = self.plugin.on_chat_message(text="这是我们的约定，永远都是！", sender="猫娘")
         self.assertNotIn("diary_moment", again.value)
@@ -771,6 +789,23 @@ class PluginSmokeTests(unittest.TestCase):
         after = asyncio.run(self.plugin.entry_tool_calls())
         self.assertEqual(after.value["items"][0]["entry"], "nope")
         self.assertFalse(after.value["items"][0]["ok"])
+
+    def test_llm_calls_log_is_trimmed(self):
+        self._boot()
+        path = self.data_root / "llm_calls.jsonl"
+        path.write_text(
+            "\n".join(f'{{"ts": {index}}}' for index in range(20)) + "\n",
+            encoding="utf-8",
+        )
+        with mock.patch.object(PLUGIN_MODULE, "LLM_CALLS_MAX_BYTES", 1), \
+                mock.patch.object(PLUGIN_MODULE, "LLM_CALLS_KEEP_LINES", 5):
+            self.plugin._record_llm_call(today(), "unit", {"prompt_tokens": 1}, ok=True, ms=1)
+
+        lines = path.read_text(encoding="utf-8").splitlines()
+        # 裁剪到最近 5 行，再追加本次记录
+        self.assertEqual(len(lines), 6)
+        self.assertIn('"unit"', lines[-1])
+        self.assertEqual(lines[0], '{"ts": 15}')
 
     def test_capsule_due_reminder_once(self):
         self._boot()
@@ -987,6 +1022,55 @@ class PluginSmokeTests(unittest.TestCase):
         self.assertEqual(len(hits), 1)
         self.assertIn("待到天黑", hits[0]["snippet"])
 
+    def test_second_character_gets_isolated_archive(self):
+        """第二个角色只写自己的档案目录；默认档案（首个角色）沿用 data 根，互不串档。"""
+
+        self._boot()
+        from chronicle.models import Turn  # type: ignore
+
+        day = today()
+        added = self.plugin._ingest(
+            [
+                Turn(ts=self.now, text="这是默认角色的台词", role="user", character="YUI"),
+                Turn(
+                    ts=self.now + 1,
+                    text="这是第二位角色的台词",
+                    role="assistant",
+                    character="芭芭拉",
+                ),
+            ]
+        )
+        self.assertEqual(sum(added.values()), 2)
+
+        # 默认档案：还是原来的 data/raw，第二位角色一句都不许进来
+        self.assertEqual(self.plugin._store_for("YUI").root, self.data_root)
+        default_raw = (self.data_root / "raw" / f"{day}.jsonl").read_text(encoding="utf-8")
+        self.assertIn("这是默认角色的台词", default_raw)
+        self.assertNotIn("这是第二位角色的台词", default_raw)
+
+        # 新角色：独立目录，只有它自己的话
+        other_root = self.data_root / "characters" / "芭芭拉"
+        self.assertTrue((other_root / "raw" / f"{day}.jsonl").is_file())
+        other_raw = (other_root / "raw" / f"{day}.jsonl").read_text(encoding="utf-8")
+        self.assertIn("这是第二位角色的台词", other_raw)
+        self.assertNotIn("这是默认角色的台词", other_raw)
+
+        # 注册表：默认档案钉在首个角色上，新角色登记在案
+        self.assertEqual(self.plugin._archives.default, "YUI")
+        self.assertTrue(self.plugin._archives.known("芭芭拉"))
+
+        # 切角色只换视图：当前档案跟着宿主角色走，store 指向对应目录
+        self.plugin.ctx._current_lanlan = "芭芭拉"
+        self.plugin._archive_cache = ("", 0.0)
+        self.assertEqual(self.plugin._sync_archive(), "芭芭拉")
+        self.assertEqual(self.plugin.store.root, other_root)
+        self.assertEqual(self.plugin.store.list_raw_days(), [day])
+        # 另一个档案的天数不受影响
+        self.plugin.ctx._current_lanlan = "YUI"
+        self.plugin._archive_cache = ("", 0.0)
+        self.plugin._sync_archive()
+        self.assertEqual(self.plugin.store.root, self.data_root)
+
     def test_turn_reference_chat_trigger_returns_to_catgirl(self):
         self._boot()
         from chronicle.models import Turn  # type: ignore
@@ -1087,7 +1171,7 @@ class PluginSmokeTests(unittest.TestCase):
         self.assertIsNone(result.value.get("memory_cue"))
         self.assertEqual(len(self.plugin.pushed), before)
 
-    def test_cat_diary_replace_and_auto_tidy_skips_without_model(self):
+    def test_cat_diary_append_and_replace(self):
         self._boot()
         day = today()
         asyncio.run(self.plugin.entry_cat_write_diary(text="第一版喵～"))
@@ -1101,11 +1185,6 @@ class PluginSmokeTests(unittest.TestCase):
         text = self.plugin.store.read_cat_diary(day)
         self.assertNotIn("第一版", text)
         self.assertIn("重写版", text)
-
-        # 没有模型时自动整理直接跳过，不改备忘录
-        tidy = asyncio.run(self.plugin._auto_tidy_memo())
-        self.assertEqual(tidy["status"], "skipped")
-        self.assertEqual(self.plugin.pushed, [])
 
     def test_memory_cards_crud_entries(self):
         self._boot()
@@ -1614,6 +1693,27 @@ class PluginSmokeTests(unittest.TestCase):
         self.assertTrue(history)
         self.assertIn("今天好累", history[-1]["text"])
 
+    def test_catalog_opens_from_natural_phrase(self):
+        """说「打开拾光」也能开窗（不只有 #拾光）；长句里提到拾光不误触。"""
+
+        self._boot()
+        self.ctx.config.payload["chronicle"]["catalog_enabled"] = True
+        self.plugin._apply_config(self.ctx.config.payload)
+        calls: list[str] = []
+        self.plugin._open_catalog_async = lambda query: calls.append(query)
+
+        result = self.plugin.on_chat_message(text="打开拾光", sender="主人")
+        self.assertTrue(result.value.get("catalog", {}).get("requested"))
+        deadline = time.time() + 2
+        while not calls and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(calls, [""], "「打开拾光」应该按空搜索词开窗")
+
+        quiet = self.plugin.on_chat_message(
+            text="我们今天聊了拾光这个功能还挺好用的我觉得还行", sender="主人"
+        )
+        self.assertNotIn("catalog", quiet.value)
+
     def test_screening_review_and_scene_cover(self):
         self.config_payload["chronicle"]["screening_enabled"] = True
         self._boot()
@@ -1729,7 +1829,13 @@ class PluginSmokeTests(unittest.TestCase):
         self.plugin.llm_endpoint = PLUGIN_MODULE.llm_mod.LlmEndpoint(
             base_url="http://stub", model="stub-model"
         )
-        with mock.patch.object(self.plugin, "_refresh_llm", lambda: None), \
+        with mock.patch.object(PLUGIN_MODULE, "_in_finalize_window", lambda now=None: True), \
+                mock.patch.object(self.plugin, "_refresh_llm", lambda: None), \
+                mock.patch.object(
+                    self.plugin,
+                    "_ensure_model_alive",
+                    mock.AsyncMock(return_value=(True, "")),
+                ), \
                 mock.patch.object(PLUGIN_MODULE.llm_mod, "achat_completion_with_retry", fake_retry), \
                 mock.patch.object(PLUGIN_MODULE.llm_mod, "achat_completion", fake_single):
             result = asyncio.run(self.plugin._run_day_pack(day))
@@ -1739,32 +1845,22 @@ class PluginSmokeTests(unittest.TestCase):
         self.assertEqual(result["tasks"]["title"], "ok")
         self.assertEqual(result["tasks"]["memo"], "ok")
         self.assertEqual(result["tasks"]["diary"], "ok")
+        # 默认素材选择=使用备忘录：整理只看备忘录（不挂对话素材），之后标题/卡片/日记
+        # 整天共用同一份「整理后的备忘录」素材前缀；对话原话素材不落盘、不混用
         material_path = self.data_root / "material" / f"{day}.txt"
-        self.assertTrue(material_path.is_file(), "素材包应落盘复用")
-        material_text = material_path.read_text(encoding="utf-8")
-        # 备忘录整理/标题/记忆卡共用落盘的原话素材；日记路线（默认备忘录）改用
-        # 统计+当天备忘录的素材，骨架与各分段之间仍逐字节共用同一前缀
-        for prompt, _ in seen[:3]:
+        self.assertFalse(material_path.exists(), "备忘录路线不该再生成对话素材包")
+        memo_pack = seen[1][0].rsplit("\n", 1)[0]
+        self.assertIn("【素材包 v2·备忘录】", memo_pack)
+        self.assertNotIn("【当天对话原话", memo_pack)
+        for prompt, _ in seen[1:]:
             self.assertTrue(
-                prompt.startswith(material_text), "素材前缀被改动，缓存会全部失效"
+                prompt.startswith(memo_pack), "标题/卡片/日记应共用同一份备忘录素材前缀"
             )
-        self.assertIn("【素材包 v2·备忘录】", seen[3][0])
-        self.assertNotIn("【当天对话原话", seen[3][0])
-        heads = [p for p, _ in seen[3:]]
-        common = ""
-        for i, ch in enumerate(heads[0]):
-            if all(len(h) > i and h[i] == ch for h in heads[1:]):
-                common += ch
-            else:
-                break
-        self.assertGreater(len(common), 100, "日记骨架/分段应共用同一素材前缀")
-        self.assertIn("【当天备忘录（唯一依据）】", common)
-        for prompt, _ in seen[3:]:
-            self.assertTrue(prompt.startswith(common))
+        self.assertIn("任务：整理", seen[0][0])
+        self.assertNotIn("【当天对话原话", seen[0][0], "整理备忘录不该带对话素材")
         # 日记已写，且调用顺序是 备忘录整理 → 标题 → 卡片 → 骨架 → 分段
         self.assertTrue(self.plugin.store.has_diary(day))
         self.assertEqual(len(seen), 7)  # 备忘录 + 标题 + 卡片 + 骨架 + 3 段日记
-        self.assertIn("任务：整理", seen[0][0])
         self.assertIn("章节标题", seen[1][0])
         self.assertIn("记忆卡", seen[2][0])
         self.assertIn("先不要写日记", seen[3][0])
@@ -1774,11 +1870,181 @@ class PluginSmokeTests(unittest.TestCase):
         self.assertIn("cached_tokens", ledger[0])
 
 
-    def test_backfill_queue_one_day_per_interval_with_daily_cap(self):
+    def test_day_pack_transcript_branch_archives_old_records_and_uses_dialogue(self):
+        """素材选择=使用对话：原记录藏进隐藏区、用对话重构备忘录，标题/卡片/日记只用对话素材。"""
         self._boot()
         from chronicle.models import Turn  # type: ignore
 
-        # 三天历史积压：有原话、有备忘录，没日记也没整理过
+        yesterday = Turn(ts=self.now - 86400, text="昨天在营地烤了小鱼", role="user", speaker="主人")
+        self.plugin.store.append_turns([yesterday])
+        day = yesterday.day
+        old_records = "- 14:30 主人烤了小鱼"
+        PLUGIN_MODULE.memo_mod.write(
+            self.plugin.store,
+            day,
+            PLUGIN_MODULE.memo_mod.compose("前一天的事。", old_records),
+        )
+        self.plugin.cfg.diary_source = "transcript"
+
+        seen: list[str] = []
+
+        async def fake_retry(endpoint, prompt, *, attempts=3, timeout=60.0, temperature=0.4,
+                             logger=None, retry_delay=1.0, system=None, meta=None):
+            seen.append(prompt)
+            if "新增的这几段对话" in prompt:
+                return "- 14:05 主人和猫娘在营地烤小鱼", "", 1
+            if "任务：整理" in prompt:
+                return "- 14:05 主人和猫娘在营地烤小鱼", "", 1
+            if "章节标题" in prompt:
+                return "烤小鱼的长夜", "", 1
+            if "记忆卡" in prompt:
+                return "无", "", 1
+            if "先不要写日记" in prompt:
+                return "1. 烤鱼\n2. 聊天\n3. 睡觉", "", 1
+            return f"第{len(seen)}段正文", "", 1
+
+        self.plugin.llm_endpoint = PLUGIN_MODULE.llm_mod.LlmEndpoint(
+            base_url="http://stub", model="stub-model"
+        )
+        with mock.patch.object(PLUGIN_MODULE, "_in_finalize_window", lambda now=None: True), \
+                mock.patch.object(self.plugin, "_refresh_llm", lambda: None), \
+                mock.patch.object(
+                    self.plugin,
+                    "_ensure_model_alive",
+                    mock.AsyncMock(return_value=(True, "")),
+                ), \
+                mock.patch.object(PLUGIN_MODULE.llm_mod, "achat_completion_with_retry", fake_retry):
+            result = asyncio.run(self.plugin._run_day_pack(day))
+
+        self.assertEqual(result["branch"], "transcript")
+        self.assertEqual(result["tasks"]["memo_rebuild"], "ok")
+        visible = PLUGIN_MODULE.memo_mod.read(self.plugin.store, day)
+        self.assertIn("营地烤小鱼", visible)
+        self.assertNotIn("主人烤了小鱼", visible, "旧的当天记录不该还留在可见区")
+        archived = PLUGIN_MODULE.memo_mod.read_archived(self.plugin.store, day)
+        self.assertIn("主人烤了小鱼", archived, "原记录应留在同文件的隐藏存档里")
+        material_path = self.data_root / "material" / f"{day}.txt"
+        self.assertTrue(material_path.is_file(), "对话路线素材包应落盘")
+        material_text = material_path.read_text(encoding="utf-8")
+        # 重构备忘录不挂素材；对话分支不再重复整理备忘录；标题、卡片、日记都只用对话素材包
+        self.assertIn("新增的这几段对话", seen[0])
+        self.assertFalse(any("任务：整理" in prompt for prompt in seen), "对话分支不该再整理一遍备忘录")
+        for prompt in seen[1:]:
+            self.assertTrue(prompt.startswith(material_text), "对话路线应共用对话原话素材")
+            self.assertNotIn("【当天备忘录", prompt)
+        # 界面读到的可见备忘录仍是正常结构，且不带隐藏存档标记
+        self.assertNotIn(PLUGIN_MODULE.memo_mod.HIDDEN_HEAD, visible)
+
+    def test_day_branch_material_follows_diary_source(self):
+        self._boot()
+        from chronicle.models import Turn  # type: ignore
+
+        turn = Turn(ts=self.now - 86400, text="昨天一起烤了小鱼", role="user", speaker="主人")
+        self.plugin.store.append_turns([turn])
+        day = turn.day
+        PLUGIN_MODULE.memo_mod.write(
+            self.plugin.store,
+            day,
+            PLUGIN_MODULE.memo_mod.compose("前一天的事。", "- 晚上一起烤了小鱼"),
+        )
+
+        self.plugin.cfg.diary_source = "memor"
+        memo_pack = self.plugin._day_branch_material(day)
+        self.assertTrue(memo_pack.startswith("【素材包 v2·备忘录】"))
+        self.assertNotIn("【当天对话原话", memo_pack)
+
+        self.plugin.cfg.diary_source = "transcript"
+        conv_pack = self.plugin._day_branch_material(day)
+        self.assertTrue(conv_pack.startswith("【素材包 v2·对话原话】"))
+        self.assertNotIn("【当天备忘录", conv_pack)
+
+    def test_memo_branch_falls_back_when_memo_too_short(self):
+        self._boot()
+        from chronicle.models import Turn  # type: ignore
+
+        base = self.now - 86400
+        turns = [
+            Turn(
+                ts=base + i,
+                text=f"聊天 {i}",
+                role="user" if i % 2 == 0 else "assistant",
+                speaker="主人" if i % 2 == 0 else "猫娘",
+            )
+            for i in range(60)
+        ]
+        self.plugin.store.append_turns(turns)
+        day = turns[0].day
+        PLUGIN_MODULE.memo_mod.write(
+            self.plugin.store, day, PLUGIN_MODULE.memo_mod.compose("前情", "- 一起烤鱼")
+        )
+        self.plugin.cfg.diary_source = "memor"
+
+        branch, reason = self.plugin._memo_branch_decision(day)
+        self.assertEqual(branch, "transcript")
+        self.assertTrue(reason.startswith("memo_too_short"), reason)
+        self.assertTrue(
+            self.plugin._day_branch_material(day).startswith("【素材包 v2·对话原话】")
+        )
+
+    def test_memo_branch_uses_memo_when_long_enough(self):
+        self._boot()
+        from chronicle.models import Turn  # type: ignore
+
+        base = self.now - 86400
+        turns = [
+            Turn(
+                ts=base + i,
+                text=f"聊天 {i}",
+                role="user" if i % 2 == 0 else "assistant",
+                speaker="主人" if i % 2 == 0 else "猫娘",
+            )
+            for i in range(60)
+        ]
+        self.plugin.store.append_turns(turns)
+        day = turns[0].day
+        PLUGIN_MODULE.memo_mod.write(
+            self.plugin.store,
+            day,
+            PLUGIN_MODULE.memo_mod.compose(
+                "前情", "- " + "一起烤鱼，火很小，鱼烤得很香。" * 20
+            ),
+        )
+        self.plugin.cfg.diary_source = "memor"
+
+        branch, reason = self.plugin._memo_branch_decision(day)
+        self.assertEqual(branch, "memor", reason)
+        self.assertTrue(
+            self.plugin._day_branch_material(day).startswith("【素材包 v2·备忘录】")
+        )
+
+    def test_legacy_material_pack_rebuilt_for_transcript_without_overwrite(self):
+        self._boot()
+        from chronicle.models import Turn  # type: ignore
+
+        turn = Turn(ts=self.now - 86400, text="昨天一起烤了小鱼", role="user", speaker="主人")
+        self.plugin.store.append_turns([turn])
+        day = turn.day
+        path = self.data_root / "material" / f"{day}.txt"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        legacy = (
+            "【素材包 v1】\n"
+            f"【日期】{day}\n"
+            "【当天备忘录（线索，可能有重复）】\n旧备忘不该进对话分支\n"
+            "【当天对话原话（事实来源，按时间顺序）】\n"
+        )
+        path.write_text(legacy, encoding="utf-8")
+
+        self.plugin.cfg.diary_source = "transcript"
+        material = self.plugin._day_branch_material(day)
+        self.assertTrue(material.startswith("【素材包 v2·对话原话】"))
+        self.assertNotIn("旧备忘不该进对话分支", material)
+        self.assertEqual(path.read_text(encoding="utf-8"), legacy, "旧素材文件不应被覆盖")
+
+    def test_backfill_catches_up_missed_days_in_window(self):
+        self._boot()
+        from chronicle.models import Turn  # type: ignore
+
+        # 三天历史缺口：有原话、有备忘录，没日记也没整理过
         days = []
         for offset in (10, 9, 8):
             turn = Turn(ts=self.now - offset * 86400, text=f"第{offset}天的话", role="user", speaker="主人")
@@ -1792,53 +2058,36 @@ class PluginSmokeTests(unittest.TestCase):
             PLUGIN_MODULE.memo_mod.write_tidy_mark(self.plugin.store, day, "now")
             return {"day": day, "status": "done", "tasks": {"diary": "ok"}}
 
-        with mock.patch.object(self.plugin, "_run_day_pack", fake_pack):
-            # 队列没开 → idle
-            self.assertEqual(asyncio.run(self.plugin._backfill_step())["status"], "idle")
-
+        with mock.patch.object(self.plugin, "_run_day_pack", fake_pack), mock.patch.object(
+            PLUGIN_MODULE, "_in_finalize_window", lambda now=None: True
+        ):
+            # 自动补漏关掉 → idle
             state = self.plugin.store.load_state()
             job = self.plugin._load_backfill(state)
-            job.update({"enabled": True, "interval": 1800, "limit_per_day": 2, "last_run_ts": 0.0})
+            job["auto"] = False
+            self.plugin._save_backfill(state, job)
+            self.assertEqual(asyncio.run(self.plugin._backfill_step())["status"], "idle")
+
+            # 打开自动、水位清空：一个窗口把漏掉的 3 天一起补完
+            state = self.plugin.store.load_state()
+            job = self.plugin._load_backfill(state)
+            job.update({"auto": True, "last_check_ts": 0.0, "last_check_day": days[0]})
             self.plugin._save_backfill(state, job)
 
             first = asyncio.run(self.plugin._backfill_step())
-            self.assertEqual(first["status"], "done")
-            self.assertEqual(first["count"], 1)
-            # 刚跑过 → 等下一个 30 分钟
-            self.assertEqual(asyncio.run(self.plugin._backfill_step())["status"], "waiting")
-
-            # 把上次时间拨回去，再跑一天到达上限
-            state = self.plugin.store.load_state()
-            job = self.plugin._load_backfill(state)
-            job["last_run_ts"] = 0.0
-            self.plugin._save_backfill(state, job)
-            second = asyncio.run(self.plugin._backfill_step())
-            self.assertEqual(second["count"], 2)
+            self.assertEqual(first["status"], "finished")
+            self.assertEqual(len(first["done"]), 3)
+            for day in days:
+                self.assertTrue(self.plugin.store.has_diary(day))
 
             state = self.plugin.store.load_state()
             job = self.plugin._load_backfill(state)
-            job["last_run_ts"] = 0.0
-            self.plugin._save_backfill(state, job)
-            capped = asyncio.run(self.plugin._backfill_step())
-            self.assertEqual(capped["status"], "daily_limit")
-            self.assertEqual(len(job["done"]), 2)
+            self.assertTrue(job.get("runs"), "补漏要留下运行记录")
+            self.assertGreater(float(job.get("last_check_ts") or 0), 0)
+            self.assertFalse(job.get("catching_up"))
 
-            # 上限放开后把剩下的做完 → 队列自动关闭
-            state = self.plugin.store.load_state()
-            job = self.plugin._load_backfill(state)
-            job.update({"last_run_ts": 0.0, "limit_per_day": 10})
-            self.plugin._save_backfill(state, job)
-            third = asyncio.run(self.plugin._backfill_step())
-            self.assertEqual(third["status"], "done")
-
-            state = self.plugin.store.load_state()
-            job = self.plugin._load_backfill(state)
-            job["last_run_ts"] = 0.0
-            self.plugin._save_backfill(state, job)
-            finished = asyncio.run(self.plugin._backfill_step())
-            self.assertEqual(finished["status"], "finished")
-            self.assertFalse(self.plugin.store.load_state()["backfill_job"]["enabled"])
-            self.assertEqual(len(days), 3)
+            # 5 天周期内不再重复跑
+            self.assertEqual(asyncio.run(self.plugin._backfill_step())["status"], "idle")
 
     def test_backfill_retry_does_not_consume_daily_quota(self):
         self._boot()
@@ -1851,16 +2100,26 @@ class PluginSmokeTests(unittest.TestCase):
         async def fake_pack(day=None, **kwargs):
             return {"day": day, "status": "failed", "tasks": {"memo": "failed:timeout"}}
 
-        with mock.patch.object(self.plugin, "_run_day_pack", fake_pack):
+        with mock.patch.object(self.plugin, "_run_day_pack", fake_pack), mock.patch.object(
+            PLUGIN_MODULE, "_in_finalize_window", lambda now=None: True
+        ):
             state = self.plugin.store.load_state()
             job = self.plugin._load_backfill(state)
-            job.update({"enabled": True, "interval": 1800, "limit_per_day": 1, "last_run_ts": 0.0})
+            job.update({"auto": True, "last_check_ts": 0.0, "last_check_day": turn.day})
             self.plugin._save_backfill(state, job)
 
             first = asyncio.run(self.plugin._backfill_step())
-            self.assertEqual(first["status"], "retry")
-            # 失败重试不占当天配额，第二天数仍是 0
-            self.assertEqual(first["count"], 0)
+            self.assertEqual(first["status"], "continue")
+            self.assertEqual(first["failed"], [turn.day])
+            self.assertFalse(self.plugin.store.has_diary(turn.day))
+
+            # 连续失败到上限后放弃这一天，周期收尾
+            asyncio.run(self.plugin._backfill_step())
+            last = asyncio.run(self.plugin._backfill_step())
+            self.assertEqual(last["status"], "finished")
+            state = self.plugin.store.load_state()
+            job = self.plugin._load_backfill(state)
+            self.assertGreaterEqual(int(job["gave_up"].get(turn.day) or 0), 3)
 
     def test_push_to_catgirl_carries_target_lanlan(self):
         self._boot()

@@ -215,7 +215,8 @@ class XubaiL0Tests(unittest.TestCase):
         self.assertEqual(second["routed_user"], 0)
         self.assertEqual(len(self.plugin.pushed), before + 1)
         # 即使时间水位被回拨（模拟 @message 与轮询双通道），指纹去重仍然生效
-        self.plugin._harvest_seen_ts = 0
+        # （水位按角色档案各一份：这里把当前档案的水位回拨到 0）
+        self.plugin._harvest_seen_ts = {self.plugin._current_archive(): 0.0}
         third = asyncio.run(self.plugin._harvest_from_bus())
         self.assertEqual(third["routed_user"], 0)
         self.assertEqual(len(self.plugin.pushed), before + 1)
@@ -603,6 +604,65 @@ class XubaiL0Tests(unittest.TestCase):
         self.assertEqual(parse("叙白14号115条", "叙白"), (f"{year_s}-{month_s}-14", "第115条"))
         # 「叙白115条」没写日期 → 空串，交给调用处落到当日
         self.assertEqual(parse("叙白115条", "叙白"), ("", "第115条"))
+
+    def _seed_today(self):
+        now = time.time()
+        self.plugin.store.append_turns(
+            [
+                Turn(ts=now - 90, text="主人刚才说的话", role="user"),
+                Turn(ts=now - 60, text="好呀，我们去看油菜花", role="assistant"),
+            ]
+        )
+        self.plugin._turns_cache.clear()
+
+    # 写日记提醒只说一句，不再把最近原话塞进她的上下文
+    def test_diary_nudge_has_no_material(self):
+        self._boot()
+        self._seed_today()
+        self.plugin._diary_moment_at = 0.0
+        result = self.plugin._route_chat_turn(
+            [Turn(ts=time.time(), text="我们约定好了，永远都不许反悔", role="user")]
+        )
+        self.assertIsNotNone(result.get("diary_moment"))
+        body = self._last_text()
+        self.assertNotIn("素材我替你收好了", body)
+        self.assertIn("帮我记", body)
+
+    # 她回一句「帮我记」：叙白照她上一句原话代笔，可见性跟随当天最后一条
+    def test_catgirl_record_writes_quoted_line(self):
+        self._boot()
+        self._seed_today()
+        self.plugin.store.append_cat_diary(today(), "她先前写的私密那条", visibility="private")
+        self.plugin._diary_moment_at = time.time()
+        result = self.plugin._route_chat_turn(
+            [Turn(ts=time.time(), text="叙白，帮我记一下「永远都不许不喜欢我」", role="assistant")]
+        )
+        record = result.get("spirit_diary_record")
+        self.assertTrue(record and record["written"], record)
+        self.assertEqual(record["content"], "永远都不许不喜欢我")
+        entry = self.plugin.store.cat_diary_entries(today())[-1]
+        self.assertEqual(entry["author"], "spirit")
+        self.assertEqual(entry["author_name"], "叙白")
+        self.assertEqual(entry["visibility"], "private")
+
+    # 没点名时取她上一句；窗口外、已有同样内容都不代笔
+    def test_catgirl_record_guards(self):
+        self._boot()
+        self._seed_today()
+        spoken = Turn(ts=time.time(), text="叙白帮我记一下刚才那句吧", role="assistant")
+        # 窗口外（叙白没提醒过）不认这句
+        self.plugin._diary_intent_at = 0.0
+        self.plugin._diary_moment_at = 0.0
+        self.assertIsNone(self.plugin._route_chat_turn([spoken]).get("spirit_diary_record"))
+        # 窗口内：取她上一句原话
+        self.plugin._diary_moment_at = time.time()
+        result = self.plugin._route_chat_turn([spoken])
+        self.assertEqual(result["spirit_diary_record"]["content"], "好呀，我们去看油菜花")
+        # 同样内容已在当天日记里 → 不重复写（代写成功会关窗口，这里重新开）
+        self.plugin._diary_moment_at = time.time()
+        again = self.plugin._route_chat_turn([spoken])
+        self.assertTrue(again["spirit_diary_record"].get("suppressed"))
+        self.assertEqual(len(self.plugin.store.cat_diary_entries(today())), 1)
 
 
 if __name__ == "__main__":

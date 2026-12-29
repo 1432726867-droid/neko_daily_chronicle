@@ -19,6 +19,9 @@ TITLE_MAX_CHARS = 24
 #: 备忘录的两个分区标题。当天第一条（宿主快照）进「前情提要」，之后按对话生成的记录进「当天记录」。
 PREFACE_HEAD = "【前情提要】"
 RECORDS_HEAD = "【当天记录】"
+#: 分支 2（使用对话重构备忘录）时，被顶掉的宿主记录正文挪到同文件末尾这个标记后面，
+#: 平时 ``read()`` / 界面 / 素材都不返回它，只在存储里留底以便回退。
+HIDDEN_HEAD = "【原记录·已隐藏】"
 
 _PUNCT_RE = re.compile(r"[\s\u3000，。、；：！？,.;:!?—\-…“”\"'‘’（）()【】\[\]《》<>｜|]+")
 _BULLET_RE = re.compile(r"^(?:[-•·*]|\d+[.、)）])\s*")
@@ -57,6 +60,42 @@ def split_sections(text: str) -> tuple[str, str]:
     return "\n".join(preface).strip(), "\n".join(records).strip()
 
 
+# ── 备忘录是否够用（不够就切对话分支） ──────────────────────────────
+
+#: 对话少于这个条数时不做长度比例判断，避免短聊被误判。
+MEMO_MIN_TURNS_FOR_LENGTH = 30
+#: 每条对话至少应沉淀的备忘录字数（真实数据中位数约 17 字/条，这里取保守下限）。
+MEMO_MIN_CHARS_PER_TURN = 4
+#: 30 条对话对应的最低字数；更长的对话按 4 字/条递增。
+MEMO_MIN_CHARS_FLOOR = 120
+#: 单日最低字数上限，避免超长对话把门槛抬得过高。
+MEMO_MIN_CHARS_CAP = 1500
+
+
+def expected_memo_chars(turn_count: int) -> int:
+    """按对话条数算「这份备忘录至少该有多长」；少于 30 句返回 0（不判）。"""
+
+    count = max(0, int(turn_count or 0))
+    if count < MEMO_MIN_TURNS_FOR_LENGTH:
+        return 0
+    return min(MEMO_MIN_CHARS_CAP, max(MEMO_MIN_CHARS_FLOOR, count * MEMO_MIN_CHARS_PER_TURN))
+
+
+def memo_is_sufficient(memo_text: str, turn_count: int) -> tuple[bool, str]:
+    """备忘录是否够支撑当天的标题/记忆卡/日记；返回 ``(够不够, 原因)``。"""
+
+    raw = str(memo_text or "").strip()
+    if not raw:
+        return False, "memo_empty"
+    preface, records = split_sections(raw)
+    if preface and not records.strip():
+        return False, "memo_preface_only"
+    expected = expected_memo_chars(turn_count)
+    if expected and len(raw) < expected:
+        return False, f"memo_too_short:{len(raw)}<{expected}"
+    return True, ""
+
+
 def compose(preface: str, records: str) -> str:
     """把两个分区拼回一份备忘录文本。"""
 
@@ -83,6 +122,17 @@ def _split_units(text: str) -> list[str]:
             piece = unit.strip()
             if len(_norm_unit(piece)) >= 6:
                 out.append(piece)
+    return out
+
+
+def _split_clauses(text: str) -> list[str]:
+    """按小句拆宿主快照（滚动摘要常是一整句长段落，只有按逗号/分号拆开才比得出重复）。"""
+
+    out: list[str] = []
+    for piece in re.split(r"[，,；;。！？!?\n]+", str(text or "")):
+        piece = piece.strip()
+        if len(_norm_unit(piece)) >= 4:
+            out.append(piece)
     return out
 
 
@@ -191,16 +241,130 @@ def append_deduped(store: ChronicleStore, day: str, new_text: str) -> dict:
     return result
 
 
-def read(store: ChronicleStore, day: str) -> str:
-    """读当天备忘录的已存内容（空则 ``""``）。"""
+def append_host_snapshot(
+    store: ChronicleStore, day: str, snapshot: str, *, previous: str = ""
+) -> dict:
+    """把宿主 system 备忘录里**真正新增**的内容追加进「当天记录」。
 
-    return store.meta.memo_get(day)
+    宿主那条「先前对话的备忘录」是整段反复改写的滚动摘要：按整句比（旧 ``append_deduped``）
+    每次改写都对不上，同一件事会被换着说法抄好几遍。这里按小句（，、；。切开）比对：
+    - 与备忘录里已有内容（含【前情提要】）去重，早先被压进前情提要的事不再重复；
+    - 与上一次读到的快照（``previous``）去重，宿主换个措辞重写同一件事也挡得住；
+    - 只有真正没见过的小句才按原顺序拼成一条追加。
+    """
+
+    raw = re.sub(r"^先前对话的备忘录\s*[:：]\s*", "", str(snapshot or "").strip())
+    if not raw:
+        return {"added": False, "reason": "empty"}
+    existing = read(store, day).strip()
+    preface, records = split_sections(existing)
+    pool: list[str] = [_norm_unit(clause) for clause in _split_clauses(preface)]
+    pool.extend(_norm_unit(clause) for clause in _split_clauses(records))
+    pool.extend(_norm_unit(clause) for clause in _split_clauses(previous))
+    fresh: list[str] = []
+    for clause in _split_clauses(raw):
+        norm = _norm_unit(clause)
+        if len(norm) < 4 or _is_duplicate(norm, pool, threshold=0.5):
+            continue
+        pool.append(norm)
+        fresh.append(clause)
+    if not fresh:
+        return {"added": False, "reason": "unchanged"}
+    result = append_records(store, day, ["，".join(fresh)])
+    if not result.get("added"):
+        return {"added": False, "reason": "unchanged"}
+    return result
+
+
+def split_hidden(text: str) -> tuple[str, str]:
+    """拆出 (可见备忘录, 隐藏的原记录)；没有隐藏区时后者为空串。"""
+
+    raw = str(text or "")
+    idx = raw.find(HIDDEN_HEAD)
+    if idx < 0:
+        # 没有隐藏区时原样返回：``read()`` 必须和存储逐字一致（旧格式迁移的换行别被吃掉）
+        return raw, ""
+    visible = raw[:idx].rstrip()
+    hidden = raw[idx + len(HIDDEN_HEAD):].strip()
+    return visible, hidden
+
+
+def _raw(store: ChronicleStore, day: str) -> str:
+    """存储里的完整文本（含隐藏存档），只给本模块自己拼回用。"""
+
+    return str(store.meta.memo_get(day) or "")
+
+
+def _compose_full(visible: str, hidden: str) -> str:
+    body = str(visible or "").strip()
+    tail = str(hidden or "").strip()
+    if tail:
+        return (body + "\n\n" if body else "") + HIDDEN_HEAD + "\n" + tail
+    return body
+
+
+def read_archived(store: ChronicleStore, day: str) -> str:
+    """读当天备忘录里隐藏存档的原记录（不显示，只给回退/排查用）。"""
+
+    return split_hidden(_raw(store, day))[1]
+
+
+def archive_records(store: ChronicleStore, day: str, *, replace: bool = False) -> str:
+    """把当前可见的【当天记录】挪进同文件的隐藏存档（界面/素材都看不到）。
+
+    已有隐藏存档时不覆盖（保留最早那份宿主记录，后面反复重构也不动它），
+    除非 ``replace=True``。
+    """
+
+    full = _raw(store, day).strip()
+    if not full:
+        return ""
+    visible, hidden = split_hidden(full)
+    if hidden and not replace:
+        return hidden
+    preface, records = split_sections(visible)
+    body = records.strip()
+    if not body:
+        return hidden
+    # 可见区只留【前情提要】，正文整段挪进隐藏区
+    store.meta.memo_set(day, _compose_full(compose(preface, ""), body))
+    return body
+
+
+def restore_archived(store: ChronicleStore, day: str) -> bool:
+    """把隐藏存档里的原记录恢复回可见区（对话重构失败时兜底），恢复后清掉隐藏区。"""
+
+    full = _raw(store, day).strip()
+    if not full:
+        return False
+    visible, hidden = split_hidden(full)
+    if not hidden:
+        return False
+    preface, _records = split_sections(visible)
+    store.meta.memo_set(day, compose(preface, hidden))
+    return True
+
+
+def read(store: ChronicleStore, day: str) -> str:
+    """读当天备忘录的已存内容（空则 ``""``）；隐藏存档不返回。"""
+
+    return split_hidden(_raw(store, day))[0]
 
 
 def write(store: ChronicleStore, day: str, text: str) -> None:
-    """整体写回（界面"保存"时用；会覆盖）。写入后旧的"已整理"标记失效。"""
+    """整体写回（界面"保存"时用；会覆盖可见部分）。
 
-    store.meta.memo_set(day, text)
+    隐藏的原记录存档不算"可见部分"：新文本里不带存档时，把旧存档原样接回末尾。
+    写入后旧的"已整理"标记失效。
+    """
+
+    new = str(text or "")
+    if HIDDEN_HEAD in new:
+        full = new.strip()
+    else:
+        _visible, hidden = split_hidden(_raw(store, day))
+        full = _compose_full(new, hidden)
+    store.meta.memo_set(day, full)
     clear_tidy_mark(store, day)
 
 
@@ -365,8 +529,14 @@ def effective_title(
 __all__ = [
     "PREFACE_HEAD",
     "RECORDS_HEAD",
+    "HIDDEN_HEAD",
     "TITLE_MAX_CHARS",
     "append_deduped",
+    "append_host_snapshot",
+    "archive_records",
+    "read_archived",
+    "restore_archived",
+    "split_hidden",
     "append_new",
     "append_records",
     "clear_tidy_mark",

@@ -67,6 +67,10 @@ llm_max_chars = 24000           # 提示词里最多放多少字的对话原文
 llm_timeout_seconds = 150.0     # 单次请求超时（慢模型上写长日记要留够时间）
 llm_retry_attempts = 3          # 请求失败后的重试次数上限（含第一次尝试）
 llm_temperature = 0.4
+# 模型单价（元 / 百万 token），只影响浏览页「模型用量」里的费用估算
+price_cache_hit = 0.5           # 缓存命中的输入
+price_cache_miss = 4.0          # 未命中的输入
+price_output = 12.0             # 输出
 # 日记正文来源：memor = 只用当天备忘录；transcript = 只用当天对话原话；auto = 有备忘录用备忘录，否则用原话
 diary_source = "memor"
 
