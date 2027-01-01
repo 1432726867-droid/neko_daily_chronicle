@@ -6,7 +6,9 @@
 * 到期前只返回元信息（作者、解锁日期、字数），**正文绝不下发**；
 * 到期后（本地日期 >= unlock_day）才能读到正文；
 * 作者分 ``master`` / ``catgirl``：主人可在面板/浏览页封存，猫娘可经
-  ``@llm_tool`` 用自己的口吻写。
+  ``@llm_tool`` 用自己的口吻写；
+* ``repeat_yearly``（生日 / 纪念日）：到期提醒后由 ``roll_next_year`` 本地续封
+  下一年的一枚，旧的这枚照常留档可读，不覆盖、不改写。
 """
 
 from __future__ import annotations
@@ -15,8 +17,10 @@ import json
 import re
 import time
 import uuid
+from collections.abc import Mapping
+from datetime import date as _date
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
 from .models import local_day_key
 
@@ -113,6 +117,7 @@ def _public(record: dict, today: str, *, include_text: bool, store: Any) -> dict
         "locked": locked,
         "days_left": max(0, _days_between(today, unlock_day)) if locked else 0,
         "chars": len(text.strip()),
+        "repeat_yearly": bool(record.get("repeat_yearly")),
     }
     if include_text and not locked:
         item["text"] = text
@@ -126,6 +131,8 @@ def write(
     unlock_day: str,
     author: str = "master",
     now: float | None = None,
+    repeat_yearly: bool = False,
+    repeat_from: str = "",
 ) -> tuple[dict | None, str]:
     """封存一枚胶囊。返回 ``(记录, 错误码)``；成功时错误码为空串。"""
 
@@ -155,6 +162,10 @@ def write(
         "author": who,
         "text": content,
     }
+    if repeat_yearly:
+        record["repeat_yearly"] = True
+    if str(repeat_from or "").strip():
+        record["repeat_from"] = str(repeat_from).strip()
     path = capsule_path(store, capsule_id)
     if path is None:
         return None, "bad_id"
@@ -297,6 +308,71 @@ def save_opened_ids(store: Any, ids: list[str]) -> None:
         )
 
 
+def next_year_day(day: str) -> str:
+    """同月同日的下一年（``2026-05-20`` → ``2027-05-20``）。
+
+    2 月 29 日在非闰年落到 2 月 28 日；日期非法返回空串。
+    """
+
+    try:
+        current = _date.fromisoformat(str(day or "").strip())
+    except ValueError:
+        return ""
+    year = current.year + 1
+    for day_num in (current.day, current.day - 1, current.day - 2):
+        try:
+            return _date(year, current.month, day_num).isoformat()
+        except ValueError:
+            continue
+    return ""
+
+
+def _rolled_from(store: Any, source_id: str) -> bool:
+    """这一枚是不是已经续封过了（每枚源胶囊只续一次，防止重复提醒时叠加）。"""
+
+    directory = Path(store.capsule_dir)
+    if not directory.is_dir():
+        return False
+    for path in directory.glob(f"*{CAPSULE_SUFFIX}"):
+        data = _load(store, path.stem)
+        if data is not None and str(data.get("repeat_from") or "") == source_id:
+            return True
+    return False
+
+
+def roll_next_year(
+    store: Any, record: Mapping[str, Any], *, now: float | None = None
+) -> dict | None:
+    """把一枚「每年」胶囊续封到下一年；不是每年胶囊或已续过返回 ``None``。
+
+    旧的那枚不改写（留档可读），新的这枚正文 / 作者照抄，解锁日 +1 年。
+    """
+
+    source = str(record.get("id") or "")
+    text = str(record.get("text") or "")
+    if not source or not text.strip() or not record.get("repeat_yearly"):
+        return None
+    next_day = next_year_day(str(record.get("unlock_day") or ""))
+    today = local_day_key(now)
+    # 好几年没开机：一路往后推，直到落在今天之后（续出来的必须是未来的一枚）
+    for _ in range(12):
+        if not next_day or next_day > today:
+            break
+        next_day = next_year_day(next_day)
+    if not next_day or next_day <= today or _rolled_from(store, source):
+        return None
+    rolled, _error = write(
+        store,
+        text=text,
+        unlock_day=next_day,
+        author=str(record.get("author") or "master"),
+        now=now,
+        repeat_yearly=True,
+        repeat_from=source,
+    )
+    return rolled
+
+
 __all__ = [
     "CAPSULE_AUTHORS",
     "CAPSULE_MAX_CHARS",
@@ -307,10 +383,12 @@ __all__ = [
     "by_time",
     "capsule_path",
     "list_all",
+    "next_year_day",
     "normalize_day",
     "notified_ids",
     "opened_ids",
     "read",
+    "roll_next_year",
     "save_notified_ids",
     "save_opened_ids",
     "write",

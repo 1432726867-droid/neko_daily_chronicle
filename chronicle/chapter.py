@@ -7,15 +7,18 @@
 
 from __future__ import annotations
 
-from typing import Any, Sequence
+from collections.abc import Sequence
+from typing import Any
 
 from .models import (
     ROLE_ASSISTANT,
+    ROLE_UNKNOWN,
     ROLE_USER,
     Turn,
     format_span,
     index_map,
     speaker_order,
+    strip_favorite_marker,
     strip_urls,
     visible_turns,
 )
@@ -83,10 +86,13 @@ def _render_turn(
     max_chars: int,
     index: int = 0,
 ) -> str:
-    """渲染一句对话；``index`` 是当天序号，写成 ``**#12 猫娘**：…``。"""
+    """渲染一句对话；``index`` 是当天序号，写成 ``**#12 猫娘**：…``。
+
+    主人句尾的收藏符号（``/``、``*``）是给插件看的口令，章节里去掉再显示。
+    """
 
     speaker = turn.display_speaker(master_name=master_name, catgirl_name=catgirl_name)
-    body = turn.text
+    body = strip_favorite_marker(turn.text) if turn.role in (ROLE_USER, ROLE_UNKNOWN) else turn.text
     if max_chars and len(body) > max_chars:
         body = body[:max_chars] + "……（原文过长，已截断）"
     lines = [escape_line(line) for line in body.split("\n")]

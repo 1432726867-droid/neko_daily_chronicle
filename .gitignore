@@ -6,6 +6,9 @@
 
 # 测试与工具产物
 .tmp-tests/
+.tmp-probe/
+# 一次性的临时探针脚本（产物落在 .tmp-probe/，不进发布包）
+tools/tmp_*.py
 .test-run.log
 .pytest_cache/
 .ruff_cache/

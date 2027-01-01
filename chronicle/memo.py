@@ -171,6 +171,93 @@ def _record_lines(entries) -> list[str]:
     return out
 
 
+#: 本地聚类判定「像同一件事」的相似度：比去重阈值（0.82）宽得多，宁可多问模型一句。
+CLUSTER_THRESHOLD = 0.55
+#: 一簇最多带几句给模型（再多 prompt 变长、合并质量反而下降）
+CLUSTER_MAX_MEMBERS = 3
+#: 一次最多处理几簇，防止极端情况下把整篇备忘录都塞进 prompt
+CLUSTER_MAX_GROUPS = 12
+
+
+def _similar_for_cluster(left: str, right: str) -> bool:
+    """聚类用的宽松相似度：包含关系要求长度接近，避免把短碎片并进长句。"""
+
+    if not left or not right:
+        return False
+    shorter, longer = (left, right) if len(left) <= len(right) else (right, left)
+    if len(shorter) < 6:
+        return False
+    if shorter in longer:
+        return len(shorter) >= len(longer) * 0.6
+    if abs(len(longer) - len(shorter)) > len(longer) * 0.5:
+        return False
+    matcher = difflib.SequenceMatcher(None, left, right)
+    if matcher.real_quick_ratio() < CLUSTER_THRESHOLD:
+        return False
+    if matcher.quick_ratio() < CLUSTER_THRESHOLD:
+        return False
+    return matcher.ratio() >= CLUSTER_THRESHOLD
+
+
+def plan_clusters(records: str) -> tuple[list[tuple[str, object]], list[list[str]]]:
+    """把当天记录按行分组：互不相像的行原样保留，相像的几行凑成一簇交给模型合并。
+
+    返回 ``(segments, clusters)``：``segments`` 保持原文顺序，元素是
+    ``("keep", 原行)`` 或 ``("cluster", 簇下标)``；``clusters[i]`` 是一簇的候选原句。
+    本地只判「谁和谁像」，不替模型做取舍——这样即使模型失手，也不会静默丢内容。
+    """
+
+    lines = str(records or "").splitlines()
+    bodies = [_BULLET_RE.sub("", line).strip() for line in lines]
+    norms = [_norm_unit(body) for body in bodies]
+    assigned = [-1] * len(lines)
+    clusters: list[list[str]] = []
+    for index, norm in enumerate(norms):
+        if not norm or assigned[index] >= 0 or len(clusters) >= CLUSTER_MAX_GROUPS:
+            continue
+        members = [index]
+        for other in range(index + 1, len(lines)):
+            if assigned[other] >= 0 or not norms[other]:
+                continue
+            if len(members) >= CLUSTER_MAX_MEMBERS:
+                break
+            # 只跟簇里第一句比，避免「A像B、B像C」把不相干的内容串成一串
+            if _similar_for_cluster(norms[index], norms[other]):
+                members.append(other)
+        if len(members) < 2:
+            continue
+        group = len(clusters)
+        for member in members:
+            assigned[member] = group
+        clusters.append([bodies[member] for member in members])
+    segments: list[tuple[str, object]] = [
+        ("keep", lines[index]) if group < 0 else ("cluster", group)
+        for index, group in enumerate(assigned)
+    ]
+    return segments, clusters
+
+
+def apply_clusters(
+    segments: list[tuple[str, object]], clusters: list[list[str]], merged: list[str]
+) -> str:
+    """用模型给的「每簇一句」拼回全文：簇内其余句子被取代，位置取簇内第一句。"""
+
+    out: list[str] = []
+    placed: set[int] = set()
+    for kind, value in segments:
+        if kind == "keep":
+            out.append(str(value))
+            continue
+        group = int(value)  # type: ignore[arg-type]
+        if group in placed:
+            continue
+        placed.add(group)
+        text = str(merged[group] if group < len(merged) else "").strip()
+        if text:
+            out.append("- " + _BULLET_RE.sub("", text).strip())
+    return "\n".join(line for line in out if line.strip())
+
+
 def write_preface(store: ChronicleStore, day: str, text: str) -> dict:
     """当天**第一次**抓到宿主备忘录 → 存为「前情提要」；已有内容一律不覆盖。"""
 
@@ -241,15 +328,15 @@ def append_deduped(store: ChronicleStore, day: str, new_text: str) -> dict:
     return result
 
 
-def append_host_snapshot(
-    store: ChronicleStore, day: str, snapshot: str, *, previous: str = ""
-) -> dict:
+def append_host_snapshot(store: ChronicleStore, day: str, snapshot: str) -> dict:
     """把宿主 system 备忘录里**真正新增**的内容追加进「当天记录」。
 
     宿主那条「先前对话的备忘录」是整段反复改写的滚动摘要：按整句比（旧 ``append_deduped``）
     每次改写都对不上，同一件事会被换着说法抄好几遍。这里按小句（，、；。切开）比对：
-    - 与备忘录里已有内容（含【前情提要】）去重，早先被压进前情提要的事不再重复；
-    - 与上一次读到的快照（``previous``）去重，宿主换个措辞重写同一件事也挡得住；
+    - 只与**备忘录里已经收下的内容**（含【前情提要】）去重；
+    - 不再拿「上一次读到的快照」当去重池：上一版那样挡的是"宿主换个措辞重写"，
+      副作用却是"上次快照里有、备忘录里没有"的小句被永久压住（当天首次抓取只留
+      前情提要时，剩下整段就再也进不来；宿主改写把它挤掉后内容就永久缺了）；
     - 只有真正没见过的小句才按原顺序拼成一条追加。
     """
 
@@ -260,7 +347,6 @@ def append_host_snapshot(
     preface, records = split_sections(existing)
     pool: list[str] = [_norm_unit(clause) for clause in _split_clauses(preface)]
     pool.extend(_norm_unit(clause) for clause in _split_clauses(records))
-    pool.extend(_norm_unit(clause) for clause in _split_clauses(previous))
     fresh: list[str] = []
     for clause in _split_clauses(raw):
         norm = _norm_unit(clause)

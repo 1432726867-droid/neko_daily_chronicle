@@ -1,6 +1,8 @@
 # 与官方脚手架一致的保守配置：只做基础检查，不强制格式化。
 line-length = 120
 target-version = "py311"
+# vendor/ 是宿主窗口运行时的第三方兜底代码（原样随宿主发布），不按本仓库风格改。
+extend-exclude = ["vendor"]
 
 [lint]
 select = ["E", "F", "W", "I", "UP", "B"]

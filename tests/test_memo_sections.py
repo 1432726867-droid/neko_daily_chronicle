@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """备忘录新结构：前情提要 + 当天记录（对话生成 / 无模型去重兜底），以及日记只递正文。"""
 
 from __future__ import annotations
@@ -112,7 +111,6 @@ class MemoSectionTests(unittest.TestCase):
             self.store,
             "2026-12-18",
             "先前对话的备忘录: 傍晚两人一起去露营，在营地支起帐篷，哥哥唱着歌哄黄豆粉，之后生了火堆，半夜还煮了热牛奶。",
-            previous="先前对话的备忘录: 2026年12月18日晚，两人在营地搭帐篷，哥哥哼着歌哄黄豆粉，随后一起生了火。",
         )
         self.assertTrue(second["added"], second)
         text = memo_mod.read(self.store, "2026-12-18")
@@ -127,10 +125,23 @@ class MemoSectionTests(unittest.TestCase):
             self.store,
             "2026-12-18",
             "先前对话的备忘录: 傍晚两人一起去露营，在营地支起帐篷，哥哥唱着歌哄黄豆粉，之后生了火堆，半夜还煮了热牛奶。",
-            previous="先前对话的备忘录: 傍晚两人一起去露营，在营地支起帐篷，哥哥唱着歌哄黄豆粉，之后生了火堆，半夜还煮了热牛奶。",
         )
         self.assertFalse(third["added"])
         self.assertEqual(memo_mod.read(self.store, "2026-12-18"), before)
+
+    def test_append_host_snapshot_backfills_snapshot_only_content(self) -> None:
+        """快照里出现过、但备忘录没收下的内容必须能补进来（不能拿"上次快照"当去重池）。"""
+
+        memo_mod.write_preface(self.store, "2026-12-18", "傍晚两人去露营了。")
+        snapshot = "先前对话的备忘录: 两人在营地搭帐篷，哥哥哼着歌哄黄豆粉，随后一起生了火。"
+        # 模拟首抓只留了前情提要：整段快照当时没入库
+        self.assertNotIn("帐篷", memo_mod.read(self.store, "2026-12-18"))
+        result = memo_mod.append_host_snapshot(self.store, "2026-12-18", snapshot)
+        self.assertTrue(result["added"], result)
+        text = memo_mod.read(self.store, "2026-12-18")
+        self.assertIn("搭帐篷", text)
+        self.assertIn("一起生了火", text)
+        self.assertEqual(text.count("露营"), 1)
 
     def test_hidden_archive_keeps_original_records_out_of_sight(self) -> None:
         """对话重构前把原记录挪进同文件隐藏区：读不到、不显示，写回/恢复都不丢。"""
@@ -290,6 +301,89 @@ class MemoFlowAndDiaryBodyTests(unittest.TestCase):
             self.assertEqual(text.count("面条"), 1)
             self.assertEqual(text.count("修好了帐篷"), 1)
 
+    def test_fetch_memo_first_snapshot_seeds_whole_records(self) -> None:
+        """首抓：尾部约 100 字进【前情提要】，原文其余小句当场全部进【当天记录】。"""
+
+        self._boot()
+        self.plugin.user_data_root = self.user_root
+        early = "，".join(
+            [
+                "清早哥哥熬了一锅粥",
+                "中午两人去公园散步",
+                "下午一起修好了风筝",
+                "雨停后院子里晒被子",
+                "屋后小路上追蜻蜓",
+                "午后太阳照在木地板上",
+                "她抱着小鱼干睡了一会儿",
+                "他切了半颗草莓拌酸奶",
+                "傍晚前把晒的衣服收回来",
+                "他给她扎了小辫子",
+            ]
+        )
+        tail = "傍晚两人一起把帐篷收好，回家路上买了草莓蛋糕。"
+        snapshot = {"text": f"先前对话的备忘录: {early}。{tail}"}
+        with mock.patch.object(
+            PLUGIN_MODULE.host_store, "read_system_memo", lambda *a, **k: snapshot["text"]
+        ):
+            first = asyncio.run(self.plugin._fetch_memo_once())
+            self.assertTrue(first.get("seeded"), first)
+            day = first["day"]
+            text = memo_mod.read(self.plugin.store, day)
+            preface, records = memo_mod.split_sections(text)
+            self.assertIn("草莓蛋糕", preface)
+            # 前情提要最多向前找 200 字取整句，再往前的内容必须进【当天记录】
+            self.assertIn("清早哥哥熬了一锅粥", records)
+            self.assertNotIn("清早哥哥熬了一锅粥", preface)
+
+            # 同一份快照再抓：不重复追加
+            again = asyncio.run(self.plugin._fetch_memo_once())
+            self.assertFalse(again.get("added"), again)
+            self.assertEqual(memo_mod.read(self.plugin.store, day), text)
+
+    def test_memo_tick_fetches_when_host_store_signature_changes(self) -> None:
+        """宿主对话存储签名一变就抓一次，不必等 30 分钟；没变就没动作。"""
+
+        self._boot()
+        self.plugin.user_data_root = self.user_root
+        self.plugin._booted_at = 0.0
+        host_dir = self.user_root / "memory" / "YUI"
+        host_dir.mkdir(parents=True)
+        recent = host_dir / "recent.json"
+        recent.write_text("[]", encoding="utf-8")
+        snapshot = {"text": "先前对话的备忘录: 昨天他们搭好了帐篷。"}
+        reads = {"count": 0}
+
+        def _read(*_args, **_kwargs):
+            reads["count"] += 1
+            return snapshot["text"]
+
+        with mock.patch.object(PLUGIN_MODULE.host_store, "read_system_memo", _read):
+            asyncio.run(self.plugin.memo_tick())
+            self.assertEqual(reads["count"], 1, "第一次见到宿主存储应先抓一次")
+
+            asyncio.run(self.plugin.memo_tick())
+            self.assertEqual(reads["count"], 1, "签名没变、也没到 30 分钟，不该抓")
+
+            recent.write_text(
+                '[{"type": "human", "data": {"content": [{"text": "今天吃了草莓蛋糕"}]}}]',
+                encoding="utf-8",
+            )
+            asyncio.run(self.plugin.memo_tick())
+            self.assertEqual(reads["count"], 2, "宿主存储签名变了应立即抓")
+
+    def test_missing_host_memory_surfaces_hint(self) -> None:
+        """抓不到宿主记忆时，抓取结果与诊断状态都要带一句可照做的提示。"""
+
+        self._boot()
+        self.plugin.user_data_root = self.user_root
+        result = asyncio.run(self.plugin._fetch_memo_once())
+        self.assertEqual(result.get("reason"), "no_system_memo")
+        self.assertIn("memory_store_root", str(result.get("hint") or ""))
+
+        capture = self.plugin._capture_status()
+        self.assertEqual(capture["host_memory"]["reason"], "not_found")
+        self.assertIn("memory_store_root", str(capture.get("host_memory_hint") or ""))
+
     def test_fetch_trigger_counts_turns_and_resets_both_clocks(self) -> None:
         """抓一次就重新开始数：满 MEMO_TURN_TRIGGER 条先抓，抓完条数与 30 分钟时间一起归零。"""
 
@@ -411,6 +505,68 @@ class MemoSufficiencyTests(unittest.TestCase):
         long = memo_mod.compose("前情", "- " + "一起烤鱼，火很小，鱼烤得很香。" * 20)
         ok, reason = memo_mod.memo_is_sufficient(long, 60)
         self.assertTrue(ok, reason)
+
+
+class MemoClusterTests(unittest.TestCase):
+    """备忘录整理：本地聚类 + 只让模型合并重复的那几簇。"""
+
+    RECORDS = "\n".join(
+        [
+            "- 下午和猫娘在营地烤了小鱼，她很喜欢",
+            "- 下午和猫娘在营地烤了小鱼，她吃得很开心",
+            "- 傍晚去湖边散步，风很大",
+            "- 主人说想把放映厅的小窗拖大",
+            "- 主人说想把放映厅的小窗拖大一点",
+        ]
+    )
+
+    def test_plan_clusters_groups_duplicates_only(self):
+        segments, clusters = memo_mod.plan_clusters(self.RECORDS)
+        self.assertEqual(len(clusters), 2)
+        # 独一份的句子不进簇，原样保留
+        self.assertNotIn("傍晚去湖边散步，风很大", sum(clusters, []))
+        self.assertEqual(len(segments), 5)
+        self.assertEqual([kind for kind, _ in segments], ["cluster", "cluster", "keep", "cluster", "cluster"])
+
+    def test_plan_clusters_skips_short_fragments(self):
+        # 「嗯」「好」这类碎片不参与聚类，避免把短句并进长句
+        segments, clusters = memo_mod.plan_clusters("- 嗯\n- 嗯")
+        self.assertEqual(clusters, [])
+        self.assertEqual([kind for kind, _ in segments], ["keep", "keep"])
+
+    def test_apply_clusters_keeps_order_and_position(self):
+        segments, clusters = memo_mod.plan_clusters(self.RECORDS)
+        merged = ["下午和猫娘在营地烤了小鱼，她吃得很开心", "主人说想把放映厅的小窗拖大一点"]
+        out = memo_mod.apply_clusters(segments, clusters, merged)
+        lines = out.splitlines()
+        self.assertEqual(len(lines), 3)
+        self.assertEqual(lines[1], "- 傍晚去湖边散步，风很大")
+        self.assertTrue(lines[0].startswith("- 下午和猫娘在营地烤了小鱼"))
+        self.assertTrue(lines[2].startswith("- 主人说想把放映厅的小窗拖大"))
+
+    def test_no_duplicates_means_no_clusters(self):
+        segments, clusters = memo_mod.plan_clusters(
+            "- 早上去看了油菜花\n- 下午在书店待了很久\n- 晚上和猫娘一起煮了汤"
+        )
+        self.assertEqual(clusters, [])
+        self.assertTrue(all(kind == "keep" for kind, _ in segments))
+
+    def test_cluster_task_and_parser_roundtrip(self):
+        _segments, clusters = memo_mod.plan_clusters(self.RECORDS)
+        task = PLUGIN_MODULE.tasks_mod.memo_cluster_task("2026-12-30", clusters)
+        self.assertIn("严格输出 2 行", task)
+        self.assertIn("第 1 组", task)
+        self.assertIn("第 2 组", task)
+        merged = PLUGIN_MODULE.tasks_mod.parse_cluster_merges(
+            "1. 下午和猫娘在营地烤了小鱼，她吃得很开心\n2. 主人说想把放映厅的小窗拖大一点", 2
+        )
+        self.assertEqual(len(merged or []), 2)
+
+    def test_parser_rejects_incomplete_output(self):
+        # 少一组就整次作废：宁可保留原文，也不写回缺内容的半成品
+        self.assertIsNone(PLUGIN_MODULE.tasks_mod.parse_cluster_merges("1. 只有一组", 2))
+        self.assertIsNone(PLUGIN_MODULE.tasks_mod.parse_cluster_merges("", 1))
+        self.assertIsNone(PLUGIN_MODULE.tasks_mod.parse_cluster_merges("随便说点什么", 1))
 
 
 if __name__ == "__main__":

@@ -163,6 +163,16 @@
   pre.md strong { color: var(--accent); }
   pre.md .quote { color: var(--muted); }
   pre.md h3, pre.md h4 { margin: 10px 0 6px; }
+  /* 章节对话按「说话人 / 正文」两列栅格排：名字长短不同的行也左对齐，
+     正文折行后的续行同样从正文列起头，不再顶到最左边 */
+  pre.md .turn-grid {
+    display: grid; grid-template-columns: max-content 1fr;
+    column-gap: .5em; align-items: start;
+  }
+  pre.md .turn-grid > .who { white-space: nowrap; }
+  pre.md .turn-grid > .body { min-width: 0; white-space: pre-wrap; word-break: break-word; }
+  pre.md .turn-grid > .full { grid-column: 1 / -1; }
+  pre.md .turn-grid > .gap { grid-column: 1 / -1; height: 1em; }
 
   .note {
     background: var(--peach-soft); border: 1px solid #f5c98a;
@@ -611,6 +621,21 @@
   #card-source.clickable { cursor: pointer; text-decoration: underline; }
   #card-dirty { color: var(--warn); font-size: 12px; font-weight: 700; }
   .card-drawer-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 14px; }
+/* 礼物册 */
+.gift-list{max-height:48vh;overflow:auto;display:flex;flex-direction:column;gap:8px;padding-right:4px;margin-top:8px}
+.gift-item{border:1px solid rgba(127,127,127,.28);border-radius:10px;padding:8px 10px;cursor:pointer}
+.gift-item.coupon{border-color:rgba(214,158,74,.7)}
+.gift-item.draft{border-style:dashed;opacity:.85}
+.gift-head{display:flex;gap:8px;align-items:baseline;flex-wrap:wrap}
+.gift-name{font-weight:600}
+.gift-meta{font-size:12px;opacity:.62}
+.gift-story{margin-top:6px;line-height:1.65;white-space:pre-wrap}
+.gift-actions{display:flex;gap:6px;margin-top:8px;flex-wrap:wrap}
+.gift-filters{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
+.gift-filters button.on{border-color:rgba(214,158,74,.85)}
+.gift-form{display:flex;flex-direction:column;gap:6px;margin-top:10px;border-top:1px solid rgba(127,127,127,.25);padding-top:10px}
+.gift-form input,.gift-form select,.gift-form textarea{box-sizing:border-box}
+.gift-form textarea{min-height:64px;resize:vertical;width:100%}
 </style>
 </head>
 <body>
@@ -635,6 +660,7 @@
     <button id="btn-models">⚙️ 模型配置</button>
     <button id="btn-config">🛠️ 插件配置</button>
     <button id="btn-gallery">🖼️ 相册合集</button>
+    <button id="btn-gifts" hidden>🎁 礼物</button>
     <button id="btn-toolcalls">🧚 叙白</button>
     <button id="btn-daughter" hidden>👧 女儿</button>
     <span id="status"></span>
@@ -663,7 +689,7 @@
       <div class="hint" id="usage-totals" style="margin:6px 0 8px"></div>
       <div class="usage-scroll">
         <table>
-          <thead><tr><th>日期</th><th>调用</th><th>输入</th><th>输出</th><th>约花费(元)</th></tr></thead>
+          <thead><tr><th>调用日</th><th>调用</th><th>输入</th><th>输出</th><th>约花费(元)</th></tr></thead>
           <tbody id="usage-rows"></tbody>
         </table>
       </div>
@@ -709,6 +735,50 @@
     </div>
     <div class="modal-sub">所有章节里保存的照片都会出现在这里；点一张可以放大看。</div>
     <div class="gallery-grid" id="gallery-grid"></div>
+  </div>
+</div>
+
+<div id="gifts-overlay" class="overlay" hidden>
+  <div class="modal gallery-modal">
+    <div class="modal-head">
+      <div class="modal-title">🎁 礼物册</div>
+      <div class="modal-actions">
+        <span class="muted" id="gift-count"></span>
+        <button id="btn-gift-add" class="primary">＋ 添一件</button>
+        <button id="btn-gifts-close">关闭</button>
+      </div>
+    </div>
+    <div class="modal-sub">我送她的、她送我的都记在这里。点一件看当时的小故事。</div>
+    <div class="gift-filters" id="gift-filters">
+      <button data-filter="all" class="on">全部</button>
+      <button data-filter="to_cat">我送她的</button>
+      <button data-filter="to_master">她送我的</button>
+      <button data-filter="coupon">🎟️ 券</button>
+      <button data-filter="draft">待确认</button>
+    </div>
+    <div class="gift-list" id="gift-list"></div>
+    <div class="gift-form" id="gift-form" hidden>
+      <div class="gift-meta" id="gift-form-title">添一件礼物</div>
+      <input id="gift-form-name" placeholder="物件名或券名（2–20 字）" />
+      <div style="display:flex;gap:6px">
+        <select id="gift-form-kind">
+          <option value="item">礼物</option>
+          <option value="coupon">承诺券</option>
+        </select>
+        <select id="gift-form-giver">
+          <option value="master">我送她</option>
+          <option value="cat">她送我</option>
+        </select>
+        <input id="gift-form-day" placeholder="YYYY-MM-DD（空=今天）" style="flex:1" />
+        <input id="gift-form-at" placeholder="HH:MM" style="width:90px" />
+      </div>
+      <textarea id="gift-form-story" placeholder="小故事：40–100 字描写，可留空（今晚整理会补）"></textarea>
+      <input id="gift-form-redeem" placeholder="券面：能要求什么（8–40 字，仅承诺券）" />
+      <div class="modal-actions">
+        <button id="btn-gift-save" class="primary">保存</button>
+        <button id="btn-gift-cancel">取消</button>
+      </div>
+    </div>
   </div>
 </div>
 
@@ -906,6 +976,7 @@
       <div class="tab" data-tab="cards">📇 记忆卡</div>
       <div class="tab" data-tab="memories">⭐ 回忆录</div>
       <div class="tab" data-tab="capsule">💌 时间胶囊</div>
+      <div class="tab" data-tab="wishes">🌠 心愿单</div>
     </div>
     <div id="view-chat">
       <div class="bar" style="margin:0 0 8px">
@@ -1108,11 +1179,28 @@
           <span class="muted">日</span>
         </span>
         <button id="btn-capsule-write" class="primary">封存时间胶囊</button>
+        <label class="muted" style="display:inline-flex;align-items:center;gap:4px;cursor:pointer">
+          <input id="capsule-repeat" type="checkbox" style="width:auto;margin:0"> 每年这一天
+        </label>
         <span class="hint">到期前只显示日期，到期后正文才会出现。</span>
       </div>
       <textarea id="capsule-text" rows="5" style="width:100%; padding:8px; border:1px solid var(--line); border-radius:10px; font:13px/1.7 Consolas,'Microsoft YaHei',monospace; box-sizing:border-box" placeholder="想对未来的自己或猫娘说什么…（最多 4000 字）"></textarea>
       <div class="hint" id="capsule-meta" style="margin:8px 0"></div>
       <div id="capsules"></div>
+    </div>
+    <div id="view-wishes" hidden>
+      <div class="bar" style="margin:0 0 8px">
+        <span class="muted">她想和你一起完成的大事</span>
+        <button id="btn-wish-nudge" class="primary">递一条心愿</button>
+        <span class="hint">随机挑一条没实现的心愿递给她；再点一次会换一条。</span>
+      </div>
+      <div class="bar" style="margin:0 0 8px">
+        <input id="wish-input" maxlength="40" placeholder="写一条心愿：想和你一起完成的大事…" style="flex:1">
+        <button id="btn-wish-add" class="primary">添加</button>
+        <span class="hint">你写的不受每天一条和小事限制，但仍会查重、限 4–40 字。</span>
+      </div>
+      <div class="hint" id="wishes-meta" style="margin:0 0 8px"></div>
+      <div id="wishes"></div>
     </div>
   </section>
 </main>
@@ -1196,17 +1284,42 @@ function renderStats() {
 }
 
 // 极简 markdown 渲染：标题、粗体、引用行——够看章节与日记，不引外部库
+// 对话行（**#12 猫娘**：正文）拆成「说话人 / 正文」两列塞进同一个栅格，
+// 这样不同长度的名字不会让正文参差不齐，折行续行也对齐正文而不是顶到最左边
 function renderMarkdown(text) {
   const lines = escapeHtml(text || "").split("\n");
-  const out = [];
+  const bold = (value) => value.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  const rows = [];
+  let body = null; // 正在拼接的多行正文
+  const flushBody = () => {
+    if (body === null) return;
+    rows.push('<div class="body">' + bold(body) + "</div>");
+    body = null;
+  };
   for (const line of lines) {
-    if (/^###\s+/.test(line)) out.push("<h4>" + line.replace(/^###\s+/, "") + "</h4>");
-    else if (/^##\s+/.test(line)) out.push("<h3>" + line.replace(/^##\s+/, "") + "</h3>");
-    else if (/^#\s+/.test(line)) out.push("<h3>" + line.replace(/^#\s+/, "") + "</h3>");
-    else if (/^&gt;\s?/.test(line)) out.push('<div class="quote">' + line.replace(/^&gt;\s?/, "") + "</div>");
-    else out.push(line);
+    // 章节里的对话行：**#序号 说话人**：正文
+    const turn = line.match(/^\*\*#(\d+)\s+([^*]+)\*\*：(.*)$/);
+    if (turn) {
+      flushBody();
+      rows.push('<div class="who"><strong>#' + turn[1] + " " + turn[2] + "</strong>：</div>");
+      body = turn[3];
+      continue;
+    }
+    // 同一句里的换行原样接在正文后面，保持在正文列里
+    if (body !== null && line.trim()) {
+      body += "\n" + line;
+      continue;
+    }
+    flushBody();
+    if (!line.trim()) rows.push('<div class="gap"></div>');
+    else if (/^###\s+/.test(line)) rows.push('<div class="full"><h4>' + line.replace(/^###\s+/, "") + "</h4></div>");
+    else if (/^##\s+/.test(line)) rows.push('<div class="full"><h3>' + line.replace(/^##\s+/, "") + "</h3></div>");
+    else if (/^#\s+/.test(line)) rows.push('<div class="full"><h3>' + line.replace(/^#\s+/, "") + "</h3></div>");
+    else if (/^&gt;\s?/.test(line)) rows.push('<div class="full quote">' + line.replace(/^&gt;\s?/, "") + "</div>");
+    else rows.push('<div class="full">' + bold(line) + "</div>");
   }
-  return out.join("\n").replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  flushBody();
+  return '<div class="turn-grid">' + rows.join("") + "</div>";
 }
 
 // 调插件入口：POST /runs → 轮询 → /runs/{id}/export
@@ -1290,6 +1403,7 @@ async function loadDashboard() {
     applyLlmStatus(data.status);
     if (data.status && data.status.spirit_name) applySpiritName(data.status.spirit_name);
     applyDaughterEnabled(Boolean(data.status && data.status.daughter_enabled === true));
+    applyGiftEnabled(Boolean(data.status && data.status.gift_enabled === true));
     return;
   }
   // 聚合入口不可用（插件还没重启）时退回原来的三次请求，页面照样能用
@@ -1515,7 +1629,8 @@ async function loadCapsules() {
   const render = (item) => {
     const head =
       "<strong>" + escapeHtml(item.author_name || item.author || "") + "</strong> · " +
-      escapeHtml(item.unlock_day || "");
+      escapeHtml(item.unlock_day || "") +
+      (item.repeat_yearly ? ' <span class="muted">🔁 每年</span>' : "");
     const status = item.locked
       ? '<span class="muted">🔒 未到期（还有 ' + (item.days_left || 0) + " 天）</span>"
       : '<span style="color:var(--accent);font-weight:600">✅ 已到期</span>';
@@ -1568,13 +1683,97 @@ $("btn-capsule-write").onclick = async () => {
   if (!text) { say("胶囊正文不能为空", true); return; }
   if (!date) { say("请填写完整的解锁日期（4 位年份 / 月 / 日）", true); return; }
   const data = await guard("封存时间胶囊", () =>
-    callEntry("capsule_write", { text: text, unlock_date: date })
+    callEntry("capsule_write", {
+      text: text,
+      unlock_date: date,
+      repeat_yearly: $("capsule-repeat").checked,
+    })
   );
   if (!data) return;
   $("capsule-text").value = "";
+  $("capsule-repeat").checked = false;
   CAPSULE_DATE_INPUTS.forEach((el) => { el.value = ""; });
-  say("时间胶囊已封存，解锁日 " + (data.unlock_day || date));
+  say(
+    "时间胶囊已封存，解锁日 " + (data.unlock_day || date) +
+    (data.repeat_yearly ? "（每年这一天都会再封一枚）" : "")
+  );
   await loadCapsules();
+};
+
+// ── 心愿单（没实现的是空框，实现的打钩保留、不删除）────────────
+async function loadWishes() {
+  const data = await guard("读取心愿单", () => callEntry("wish_list", {}));
+  if (!data) return;
+  const items = data.items || [];
+  const open = items.filter((item) => !item.achieved);
+  const done = items.filter((item) => item.achieved);
+  $("wishes-meta").textContent =
+    "还没实现 " + open.length + " 条 ｜ 已实现 " + done.length + " 条";
+  const box = $("wishes");
+  if (!items.length) {
+    box.innerHTML = '<div class="muted">她还没写下心愿。</div>';
+    return;
+  }
+  const row = (item) => {
+    const when = item.achieved
+      ? "达成于 " + escapeHtml(item.achieved_day || "")
+      : (item.author === "master" ? "你写下于 " : "她写下于 ") +
+        escapeHtml(item.created_day || "");
+    const text = item.achieved
+      ? '<span class="muted" style="text-decoration:line-through">' + escapeHtml(item.text || "") + "</span>"
+      : "<strong>" + escapeHtml(item.text || "") + "</strong>";
+    return (
+      '<div style="display:flex;gap:10px;align-items:baseline;border:1px solid var(--line);border-radius:12px;padding:8px 12px;margin:6px 0">' +
+      '<span style="font-size:16px">' + (item.achieved ? "✅" : "☐") + "</span>" +
+      '<span style="flex:1">' + text + "</span>" +
+      '<span class="muted" style="font-size:12px">' + when + "</span>" +
+      '<button style="font-size:12px" data-wish-edit="' + escapeHtml(item.id || "") + '">修改</button>' +
+      "</div>"
+    );
+  };
+  const section = (label, list) =>
+    list.length
+      ? '<div class="hint" style="margin:10px 0 4px"><strong>' + label + "（" + list.length + "）</strong></div>" +
+        list.map(row).join("")
+      : "";
+  box.innerHTML = section("还没实现", open) + section("已经实现", done);
+  box.querySelectorAll("[data-wish-edit]").forEach((button) => {
+    button.onclick = async () => {
+      const wishId = button.getAttribute("data-wish-edit");
+      const item = items.find((entry) => entry.id === wishId);
+      const next = prompt("修改这条心愿", item ? item.text : "");
+      if (next === null) return;
+      const text = next.trim();
+      if (!text) return;
+      const data = await guard("修改心愿", () =>
+        callEntry("wish_edit", { wish_id: wishId, text })
+      );
+      if (!data) return;
+      say("改好啦");
+      await loadWishes();
+    };
+  });
+}
+
+$("btn-wish-nudge").onclick = async () => {
+  const data = await guard("递一条心愿", () => callEntry("wish_nudge", {}));
+  if (!data) return;
+  say(data.message || "已递给她");
+  await loadWishes();
+};
+
+$("btn-wish-add").onclick = async () => {
+  const input = $("wish-input");
+  const text = (input.value || "").trim();
+  if (!text) {
+    say("先写一条心愿再添加", true);
+    return;
+  }
+  const data = await guard("添加心愿", () => callEntry("wish_add", { text }));
+  if (!data) return;
+  input.value = "";
+  say("记下啦：" + text);
+  await loadWishes();
 };
 
 // ── 记忆卡（卡片墙 + 右侧抽屉；搜索/筛选都在前端内存里做）──────
@@ -2071,6 +2270,8 @@ async function loadLlmStatus() {
   const data = await guard("读取模型状态", () => callEntry("status", {}));
   if (!data) return;
   applyLlmStatus(data);
+  const hint = data.capture && data.capture.host_memory && data.capture.host_memory.hint;
+  if (hint) say(hint, true);
 }
 
 // ── 章节图片 / 相册合集 ────────────────────────────────────────
@@ -2394,6 +2595,133 @@ async function loadGallery() {
   renderPhotoGrid(box, items, "还没有照片。到任意章节的图片入口上传吧～");
 }
 
+// ── 礼物册 ──
+let giftCache = { items: [], counts: {} };
+let giftFilter = "all";
+let giftEditing = "";
+
+function applyGiftEnabled(enabled) {
+  const btn = $("btn-gifts");
+  if (btn) btn.hidden = !enabled;
+}
+
+function giftWhen(item) {
+  const day = String(item.day || "");
+  const at = String(item.at || "");
+  return (day || "日期未知") + (at ? " " + at : "");
+}
+
+function giftMatches(item) {
+  if (giftFilter === "draft") return item.status === "draft";
+  if (giftFilter === "to_cat") return item.to === "cat";
+  if (giftFilter === "to_master") return item.to === "master";
+  if (giftFilter === "coupon") return item.kind === "coupon";
+  return true;
+}
+
+function renderGifts() {
+  const box = $("gift-list");
+  const counts = giftCache.counts || {};
+  $("gift-count").textContent =
+    "共 " + (counts.total || 0) + " 件 · 未兑现 " + (counts.coupon_open || 0) + " 张券";
+  const items = (giftCache.items || []).filter(giftMatches);
+  if (!items.length) {
+    box.innerHTML = '<div class="muted">这里还空着。</div>';
+    return;
+  }
+  box.innerHTML = items.map((item) => {
+    const coupon = item.kind === "coupon";
+    const meta = [giftWhen(item), item.from === "master" ? "我送她的" : "她送我的"];
+    if (coupon) meta.push(item.redeemed ? "已兑现" : "未兑现");
+    if (item.status === "draft") meta.push("待确认");
+    if (item.seq) meta.push("#" + item.seq);
+    const story = item.story
+      ? '<div class="gift-story" hidden>' + escapeHtml(item.story) + "</div>"
+      : '<div class="gift-story muted" hidden>小故事还没写，今晚整理时会补上。</div>';
+    return (
+      '<div class="gift-item' + (coupon ? " coupon" : "") +
+      (item.status === "draft" ? " draft" : "") + '" data-id="' + escapeHtml(item.id) + '">' +
+        '<div class="gift-head"><span class="gift-name">' + (coupon ? "🎟️ " : "🎁 ") +
+        escapeHtml(item.name) + '</span><span class="gift-meta">' +
+        escapeHtml(meta.join(" · ")) + "</span></div>" +
+        (coupon && item.redeem_text
+          ? '<div class="gift-meta">券面：' + escapeHtml(item.redeem_text) + "</div>"
+          : "") +
+        story +
+        '<div class="gift-actions" hidden>' +
+          '<button data-act="edit">改一改</button>' +
+          (coupon
+            ? '<button data-act="redeem">' + (item.redeemed ? "撤回兑现" : "标为已兑现") + "</button>"
+            : "") +
+          '<button data-act="hide">收起来</button>' +
+        "</div>" +
+      "</div>"
+    );
+  }).join("");
+}
+
+async function loadGifts(keepOpen) {
+  if (!keepOpen) {
+    $("gifts-overlay").hidden = false;
+    $("gift-form").hidden = true;
+    $("gift-list").innerHTML = '<div class="muted">正在读取…</div>';
+  }
+  const data = await guard("读取礼物册", () => callEntry("gift_list", { include_draft: true }));
+  if (!data) return;
+  if (data.enabled === false) {
+    $("gift-list").innerHTML = '<div class="muted">礼物册还没打开，请在「插件配置」里启用它。</div>';
+    return;
+  }
+  giftCache = { items: data.items || [], counts: data.counts || {} };
+  renderGifts();
+}
+
+function openGiftForm(item) {
+  giftEditing = item ? String(item.id || "") : "";
+  $("gift-form-title").textContent = item ? "改这件礼物" : "添一件礼物";
+  $("gift-form-name").value = item ? item.name || "" : "";
+  $("gift-form-kind").value = item && item.kind === "coupon" ? "coupon" : "item";
+  $("gift-form-giver").value = item && item.from === "cat" ? "cat" : "master";
+  $("gift-form-day").value = item ? item.day || "" : "";
+  $("gift-form-at").value = item ? item.at || "" : "";
+  $("gift-form-story").value = item ? item.story || "" : "";
+  $("gift-form-redeem").value = item ? item.redeem_text || "" : "";
+  // 已有礼物只改名称、时间、故事、券面：类型 / 方向 / 日期锁定
+  ["gift-form-kind", "gift-form-giver", "gift-form-day"].forEach((id) => {
+    $(id).disabled = Boolean(item);
+  });
+  $("gift-form").hidden = false;
+  $("gift-form-name").focus();
+}
+
+async function saveGift() {
+  const name = $("gift-form-name").value.trim();
+  if (!name) return;
+  const fields = {
+    name,
+    at: $("gift-form-at").value.trim(),
+    story: $("gift-form-story").value.trim(),
+    redeem_text: $("gift-form-redeem").value.trim(),
+  };
+  if (giftEditing) {
+    const data = await guard("修改礼物", () =>
+      callEntry("gift_edit", Object.assign({ gift_id: giftEditing }, fields))
+    );
+    if (!data) return;
+  } else {
+    const data = await guard("添礼物", () =>
+      callEntry("gift_add", Object.assign({
+        kind: $("gift-form-kind").value,
+        giver: $("gift-form-giver").value,
+        day: $("gift-form-day").value.trim(),
+      }, fields))
+    );
+    if (!data) return;
+  }
+  $("gift-form").hidden = true;
+  await loadGifts(true);
+}
+
 // 记录精灵名字：跟着插件配置 spirit_name 走（默认「叙白」）
 let spiritName = "叙白";
 function applySpiritName(name) {
@@ -2410,6 +2738,67 @@ function applySpiritName(name) {
 }
 
 // 叙白的工作记录：只读展示猫娘叫她做了哪些事
+// 内部动作名翻成中文，参数/结果也按中文显示，避免满屏英文和 run_id。
+const TOOLCALL_LABELS = {
+  look: "翻找往事", get_turn: "取对话原文", read_diary: "读日记", write_diary: "写日记",
+  write_capsule: "封时间胶囊", read_capsule: "打开时间胶囊", memory_card: "翻记忆卡",
+  send_image: "发照片", write_wish: "写心愿", achieve_wish: "给心愿打钩",
+  wish_list: "查看心愿单", wish_nudge: "递一条心愿", wish_add: "添加心愿", wish_edit: "修改心愿",
+  capsule_write: "封时间胶囊", capsule_list: "列时间胶囊", capsule_nudge: "提醒补胶囊",
+  capsule_read: "打开时间胶囊", catalog_open: "打开拾光目录",
+  harvest_now: "立即补录", build_day: "生成某天章节", build_today: "生成今日章节",
+  build_all: "生成全部章节", generate_diary: "生成日记", toggle_memory: "切换记忆开关",
+  memories: "查看记忆列表", fetch_memo_now: "立即整理备忘录", save_memo: "保存备忘录",
+  save_title: "保存章节标题", save_diary: "保存日记", memo_state: "读取备忘录状态",
+  tidy_memo: "整理备忘录", list_days: "列日期", read_chapter: "读章节", select_day: "选日期",
+  backfill_start: "开始补录", backfill_stop: "停止补录", backfill_status: "补录进度",
+  recent: "最近记录", read_day: "读某天记录", search_chat: "搜对话", search: "搜索",
+  capture: "截图采集", inspect_capture: "检查采集",
+  list_images: "列图片", get_image_data: "取图片", get_image_thumb: "取缩略图",
+  upload_image: "上传图片", delete_image: "删图片", save_image_memory: "存图片记忆",
+  send_image_to_catgirl: "发图片给猫娘",
+  cards_list: "列记忆卡", cards_save: "保存记忆卡", cards_generate: "生成记忆卡",
+  cards_status: "记忆卡进度", cards_stop: "停止生成",
+  cat_write_diary: "写猫娘日记", cat_read_diary: "读猫娘日记", cat_list_days: "列日记日期",
+  list_cat_diaries: "列猫娘日记", cat_search_diary: "搜猫娘日记", cat_diary_stats: "日记统计",
+  cat_diary_throwback: "日记回顾", cat_update_diary_entry: "改猫娘日记",
+  cat_delete_diary_entry: "删猫娘日记",
+  screening_state: "读取放映状态", screening_read: "读取放映内容", screening_open: "打开放映",
+  screening_control: "控制放映", screening_comment: "写观后感", screening_invite: "邀请猫娘",
+  screening_reflection: "生成观后感", screening_set_cover: "设置封面",
+  daughter_page: "女儿页面", daughter_save: "保存女儿", daughter_exit: "退出女儿",
+  daughter_memory_list: "列女儿记忆", daughter_memory_tidy: "整理女儿记忆",
+  daughter_memory_delete: "删女儿记忆",
+  status: "查看插件状态", dashboard_state: "读取首屏", check_llm: "测试模型",
+  list_models: "列出模型", save_models: "保存模型", fetch_models: "拉取模型",
+  get_config: "读取配置", save_config: "保存配置",
+  tool_calls: "查看工作记录", llm_usage: "查看模型用量",
+};
+const TOOLCALL_ARG_LABELS = {
+  action: "动作", date: "日期", day: "日期", start: "起始条", count: "条数", limit: "上限",
+  index: "序号", seq: "序号", query: "关键词", text: "内容", title: "标题", name: "名称",
+  unlock_date: "解锁日", capsule_id: "胶囊", wish_id: "心愿", days: "天数", character: "角色",
+  status: "状态", enabled: "开关", mode: "方式", source: "来源", target: "对象",
+};
+const TOOLCALL_ERROR_LABELS = {
+  not_ready: "插件还没准备好", no_due: "还没有到期的胶囊", deliver_failed: "推送失败",
+  no_match: "没找到", error: "出错了", already: "已经做过了", empty: "没有内容",
+  no_text: "没有正文", not_found: "没找到", duplicate: "重复了",
+};
+function toolcallLabel(entry) {
+  return TOOLCALL_LABELS[entry] || entry || "未知动作";
+}
+function toolcallArgText(args) {
+  return Object.keys(args || {}).map((key) => {
+    if (key.startsWith("_")) return "";
+    const value = args[key];
+    if (value === null || value === undefined || value === "") return "";
+    let shown = typeof value === "object" ? JSON.stringify(value) : String(value);
+    if (key === "action") shown = toolcallLabel(shown);
+    if (shown.length > 60) shown = shown.slice(0, 60) + "…";
+    return (TOOLCALL_ARG_LABELS[key] || key) + "：" + shown;
+  }).filter(Boolean).join(" · ");
+}
 async function loadToolCalls() {
   $("toolcalls-overlay").hidden = false;
   const box = $("toolcalls-list");
@@ -2421,7 +2810,7 @@ async function loadToolCalls() {
   const last = items[0];
   $("toolcalls-summary").textContent = (data.date || "")
     + " · 共 " + items.length + " 次（成功 " + okCount + "）"
-    + (last ? " · 最近 " + (last.entry || "") : "");
+    + (last ? " · 最近 " + toolcallLabel(last.entry) : "");
   if (!items.length) {
     box.innerHTML = '<div class="muted">' + escapeHtml(spiritName) + '今天还没被叫过。猫娘说「' + escapeHtml(spiritName) + '，帮我翻翻昨天」时，这里就会有记录。</div>';
     return;
@@ -2430,34 +2819,30 @@ async function loadToolCalls() {
     const badge = item.ok
       ? '<span class="toolcall-badge ok">成功</span>'
       : '<span class="toolcall-badge fail">失败</span>';
-    const args = item.args || {};
-    const argText = Object.keys(args).map((key) => {
-      const value = args[key];
-      if (value === null || value === undefined || value === "") return "";
-      const shown = typeof value === "object" ? JSON.stringify(value) : String(value);
-      return key + ": " + shown;
-    }).filter(Boolean).join(" · ");
+    const argText = toolcallArgText(item.args);
     const res = item.result || {};
     const resBits = [];
     if (res.found === true) resBits.push("命中");
     if (res.found === false) resBits.push("未命中");
     if (res.saved === true) resBits.push("已保存");
-    if (res.count !== undefined) resBits.push("count=" + res.count);
-    if (res.total !== undefined) resBits.push("total=" + res.total);
-    if (res.seq !== undefined) resBits.push("#" + res.seq);
+    if (res.count !== undefined) resBits.push("条数 " + res.count);
+    if (res.total !== undefined) resBits.push("合计 " + res.total);
+    if (res.seq !== undefined) resBits.push("第 " + res.seq + " 条");
     if (res.title) resBits.push(res.title);
     if (res.spoken) resBits.push("“" + res.spoken + "”");
-    ["items_n", "results_n", "cards_n", "matches_n"].forEach((key) => {
-      if (res[key] !== undefined) resBits.push(key.replace("_n", "") + "=" + res[key]);
+    [["items_n", "条目"], ["results_n", "结果"], ["cards_n", "卡片"], ["matches_n", "匹配"]].forEach(([key, label]) => {
+      if (res[key] !== undefined) resBits.push(label + " " + res[key]);
     });
     const resultText = resBits.join(" · ");
-    const error = item.error
-      ? '<span class="toolcall-error">' + escapeHtml(item.error) + "</span>"
+    const errorCode = item.error ? String(item.error) : "";
+    const errorText = errorCode ? (TOOLCALL_ERROR_LABELS[errorCode] || errorCode) : "";
+    const error = errorText
+      ? '<span class="toolcall-error">' + escapeHtml(errorText) + "</span>"
       : "";
+    const sourceLabel = item.source === "llm" ? "猫娘 · " : (item.source === "chat" ? "口令 · " : "页面 · ");
     return '<div class="toolcall-row">' + badge
       + '<span class="toolcall-time">' + escapeHtml(item.time || "") + "</span>"
-      + "<span>" + (item.source === "llm" ? "精灵 · " : (item.source === "chat" ? "口令 · " : "宿主 · "))
-      + escapeHtml(item.entry || "") + "</span>"
+      + "<span>" + sourceLabel + escapeHtml(toolcallLabel(item.entry)) + "</span>"
       + '<span class="toolcall-time">' + (item.ms || 0) + " ms</span>"
       + error
       + (argText ? '<span class="toolcall-detail">参数：' + escapeHtml(argText) + "</span>" : "")
@@ -3242,7 +3627,7 @@ async function loadUsage() {
     const li = document.createElement("li");
     if (!item.ok) li.className = "muted";
     li.textContent =
-      item.time + " · " + (item.task || "-") + " · " + (item.day || "") +
+      item.time + " · " + (item.task || "-") + " · 整理 " + (item.target_day || item.day || "-") +
       " · 入 " + item.prompt_tokens + "（命中 " + item.cached_tokens + "）/ 出 " +
       item.completion_tokens + " · " + item.ms + "ms · ¥" +
       Number(item.cost_cny || 0).toFixed(4);
@@ -3266,6 +3651,7 @@ function openTab(tab) {
   $("view-cards").hidden = tab !== "cards";
   $("view-memories").hidden = tab !== "memories";
   $("view-capsule").hidden = tab !== "capsule";
+  $("view-wishes").hidden = tab !== "wishes";
   if (tab === "screening") loadScreening(true);
   if (tab !== "screening") stopScreeningTimers();
   if (tab === "chapter") { loadChapter(); loadChapterImages(); }
@@ -3275,6 +3661,7 @@ function openTab(tab) {
   if (tab === "cards" && !state.cards.loaded) loadCards();
   if (tab === "memories") loadMemoriesView();
   if (tab === "capsule") loadCapsules();
+  if (tab === "wishes") loadWishes();
   if (tab === "chat" && !state.rows.length) loadChat(true);
 }
 
@@ -3761,6 +4148,50 @@ $("chapter-images-overlay").onclick = (event) => {
   if (event.target === $("chapter-images-overlay")) $("chapter-images-overlay").hidden = true;
 };
 $("btn-gallery").onclick = loadGallery;
+$("btn-gifts").onclick = () => loadGifts(false);
+$("btn-gifts-close").onclick = () => { $("gifts-overlay").hidden = true; };
+$("btn-gift-add").onclick = () => openGiftForm(null);
+$("btn-gift-cancel").onclick = () => { $("gift-form").hidden = true; };
+$("btn-gift-save").onclick = saveGift;
+$("gift-filters").onclick = (ev) => {
+  const btn = ev.target.closest("button[data-filter]");
+  if (!btn) return;
+  giftFilter = btn.dataset.filter || "all";
+  $("gift-filters").querySelectorAll("button").forEach((el) => {
+    el.classList.toggle("on", el === btn);
+  });
+  renderGifts();
+};
+$("gift-list").onclick = async (ev) => {
+  const card = ev.target.closest(".gift-item");
+  if (!card) return;
+  const act = ev.target.dataset ? ev.target.dataset.act : "";
+  const id = card.dataset.id || "";
+  if (!act) {
+    // 先只看到清单，点一下才展开那一件的小故事与操作
+    card.querySelectorAll(".gift-story,.gift-actions").forEach((el) => {
+      el.hidden = !el.hidden;
+    });
+    return;
+  }
+  if (act === "edit") {
+    const item = (giftCache.items || []).find((row) => row.id === id);
+    if (item) openGiftForm(item);
+    return;
+  }
+  if (act === "redeem") {
+    const item = (giftCache.items || []).find((row) => row.id === id) || {};
+    const data = await guard("更新券状态", () =>
+      callEntry("gift_edit", { gift_id: id, redeemed: item.redeemed ? "false" : "true" })
+    );
+    if (data) await loadGifts(true);
+    return;
+  }
+  if (act === "hide") {
+    const data = await guard("收起礼物", () => callEntry("gift_hide", { gift_id: id }));
+    if (data) await loadGifts(true);
+  }
+};
 $("btn-toolcalls").onclick = loadToolCalls;
 $("btn-toolcalls-close").onclick = () => { $("toolcalls-overlay").hidden = true; };
 $("toolcalls-overlay").onclick = (event) => {
@@ -4002,7 +4433,8 @@ $("btn-fetch-models").onclick = async () => {
 const CONFIG_GROUPS = [
   {
     title: "基本",
-    keys: ["master_name", "catgirl_name", "spirit_name", "spirit_tier", "diary_language", "diary_engine",
+    keys: ["master_name", "catgirl_name", "spirit_name", "spirit_tier",
+      "favorite_prev_mark", "favorite_self_mark", "diary_language", "diary_engine",
       "diary_style", "diary_word_limit", "scene_gap_minutes"],
   },
   {

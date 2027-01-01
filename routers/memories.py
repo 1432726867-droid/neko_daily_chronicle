@@ -400,6 +400,8 @@ class MemoriesRouter(PluginRouter):
                 logger=plugin.logger,
                 retry_delay=1.0,
                 system=tasks_mod.SYSTEM if material else None,
+                # 和日包共用同一个单闸，避免手动补卡片撞上后台整理
+                pacer=getattr(plugin, "_llm_pacer", None),
             )
             return text or "", reason or "", 0
 

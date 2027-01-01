@@ -210,6 +210,20 @@
             "en": "Reminder hour (0-23)"
           }
         },
+        "capsule_repeat_enabled": {
+          "type": "boolean",
+          "title": "生日 / 纪念日胶囊（每年重复）",
+          "description": "开启后，标了「每年」的胶囊在到期提醒完会自动续封下一年的一枚；关闭时就当普通胶囊，只提醒那一次。",
+          "default": false,
+          "x-title-i18n": {
+            "zh-CN": "生日 / 纪念日胶囊（每年重复）",
+            "en": "Yearly birthday / anniversary capsule"
+          },
+          "x-description-i18n": {
+            "zh-CN": "开启后，标了「每年」的胶囊在到期提醒完会自动续封下一年的一枚；关闭时就当普通胶囊，只提醒那一次。",
+            "en": "When enabled, a capsule marked \"every year\" is automatically re-sealed for next year after its reminder; when disabled it behaves like a normal one-off capsule."
+          }
+        },
         "screening_enabled": {
           "type": "boolean",
           "title": "启用放映厅",
@@ -704,6 +718,36 @@
             "en": "1 = spirit mode (lightest): the spirit answers all recall/photo/memory-card/capsule reads itself, the catgirl keeps only diary/capsule writes; 2 = mixed (default): both direct spirit replies and catgirl tool calls work, first-come-first-served without duplicates, with a compact persona-only tool description; 3 = catgirl mode: the spirit stays silent and hidden, the catgirl does everything via the tool, whose description only describes what the tool can do."
           }
         },
+        "favorite_prev_mark": {
+          "type": "string",
+          "title": "收藏猫娘那句的符号",
+          "default": "/",
+          "maxLength": 1,
+          "description": "聊天里句尾带这个符号，就把猫娘在这条消息之前说的最后一句收进回忆录。符号后面可以跟数字表示从下往上第几条（例如 /3 = 猫娘倒数第 3 句）。只填一个字符，不能是英文字母、数字或空格。",
+          "x-title-i18n": {
+            "zh-CN": "收藏猫娘那句的符号",
+            "en": "Mark to save the catgirl's last line"
+          },
+          "x-description-i18n": {
+            "zh-CN": "聊天里句尾带这个符号，就把猫娘在这条消息之前说的最后一句收进回忆录。符号后面可以跟数字表示从下往上第几条（例如 /3 = 猫娘倒数第 3 句）。只填一个字符，不能是字母、数字或空格。",
+            "en": "End a chat message with this mark to save the catgirl's last line before it into the recall list. A number after the mark picks an older line counted from the bottom (e.g. /3 = her 3rd line from the end). One character only; letters, digits and spaces are not allowed."
+          }
+        },
+        "favorite_self_mark": {
+          "type": "string",
+          "title": "收藏自己那句的符号",
+          "default": "*",
+          "maxLength": 1,
+          "description": "聊天里句尾带这个符号，就把自己刚发的这一句收进回忆录。符号后面可以跟数字表示从下往上第几条（例如 *3 = 自己倒数第 3 句）。只填一个字符，不能是英文字母、数字或空格，也不能和上一个符号相同。",
+          "x-title-i18n": {
+            "zh-CN": "收藏自己那句的符号",
+            "en": "Mark to save your own line"
+          },
+          "x-description-i18n": {
+            "zh-CN": "聊天里句尾带这个符号，就把自己刚发的这一句收进回忆录。符号后面可以跟数字表示从下往上第几条（例如 *3 = 自己倒数第 3 句）。只填一个字符，不能是字母、数字或空格，也不能和上一个符号相同。",
+            "en": "End a chat message with this mark to save your own line into the recall list. A number after the mark picks an older line counted from the bottom (e.g. *3 = your 3rd line from the end). One character only; letters, digits, spaces and the other mark are not allowed."
+          }
+        },
         "daughter_enabled": {
           "type": "boolean",
           "title": "启用「女儿」小实验",
@@ -716,6 +760,34 @@
           "x-description-i18n": {
             "zh-CN": "关闭后完全不运行：不监听启动/退出词、不读写 daughter/ 文件夹里的资料卡与记忆、不调用模型。人设卡、记忆和运行状态都在数据目录的 daughter/ 下。",
             "en": "When off, the feature does nothing at all: no trigger words are watched, nothing under daughter/ is read or written, and no model is called."
+          }
+        },
+        "gift_enabled": {
+          "type": "boolean",
+          "title": "启用礼物册",
+          "default": false,
+          "description": "记录主人送给猫娘的、猫娘送给主人的礼物，每件带时间和一句小故事。关闭后完全静默：不扫描对话、日包不抽礼物、浏览页不显示「礼物」入口。数据存在数据目录的 gifts.jsonl。",
+          "x-title-i18n": {
+            "zh-CN": "启用礼物册",
+            "en": "Enable the gift book"
+          },
+          "x-description-i18n": {
+            "zh-CN": "记录主人送给猫娘的、猫娘送给主人的礼物，每件带时间和一句小故事。关闭后完全静默：不扫描对话、日包不抽礼物、浏览页不显示「礼物」入口。数据存在数据目录的 gifts.jsonl。",
+            "en": "Track gifts given both ways between you and the catgirl, each with a time and a short story. When off, nothing runs at all: no chat scanning, no daily extraction, and no gift button on the browse page."
+          }
+        },
+        "gift_chat_scan": {
+          "type": "boolean",
+          "title": "对话里自动认送礼",
+          "default": true,
+          "description": "礼物册打开后生效：聊天里出现「给你带了围巾」「我收到你送的小熊」这类说法时，先在本地记一条草稿（不调模型、不打断对话），当晚整理时再补时间和小故事。关掉后只靠每日整理和手动记录。",
+          "x-title-i18n": {
+            "zh-CN": "对话里自动认送礼",
+            "en": "Detect gifts in chat"
+          },
+          "x-description-i18n": {
+            "zh-CN": "礼物册打开后生效：聊天里出现「给你带了围巾」「我收到你送的小熊」这类说法时，先在本地记一条草稿（不调模型、不打断对话），当晚整理时再补时间和小故事。关掉后只靠每日整理和手动记录。",
+            "en": "Works only when the gift book is on. Phrases like \"brought you a scarf\" or \"I got the charm you gave me\" are recorded locally as drafts first (no model call, no interruption), then finished during the nightly tidy. Turn it off to rely on the nightly tidy and manual entries only."
           }
         },
         "diary_word_limit": {
@@ -877,6 +949,20 @@
           "x-title-i18n": {
             "zh-CN": "角色目录名（留空自动选最近活跃的）",
             "en": "Character store folder (empty = most recent)"
+          }
+        },
+        "memory_store_root": {
+          "type": "string",
+          "title": "宿主记忆目录（留空 = 用户数据根下的 memory）",
+          "description": "填放 recent.json / time_indexed.db 的那一层目录，可写绝对路径或相对用户数据根的路径。宿主换了记忆位置或目录名不叫 memory 时填这里，抓备忘录与对话补录都跟着走。",
+          "default": "",
+          "x-title-i18n": {
+            "zh-CN": "宿主记忆目录（留空 = 用户数据根下的 memory）",
+            "en": "Host memory folder (empty = <user data root>/memory)"
+          },
+          "x-description-i18n": {
+            "zh-CN": "填放 recent.json / time_indexed.db 的那一层目录，可写绝对路径或相对用户数据根的路径。",
+            "en": "Folder that holds recent.json / time_indexed.db; absolute path or relative to the user data root."
           }
         },
         "finalize_enabled": {

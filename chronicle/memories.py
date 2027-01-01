@@ -20,8 +20,9 @@ from __future__ import annotations
 import json
 import re
 import time
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any
 
 FILE_NAME = "memories.jsonl"
 SOURCE_KINDS = ("chapter", "diary", "neko_diary", "manual")

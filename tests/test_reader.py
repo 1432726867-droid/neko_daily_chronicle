@@ -10,7 +10,7 @@ import pathlib
 import unittest
 
 from chronicle import config as config_mod
-from chronicle import reader
+from chronicle import models, reader
 from chronicle.models import ROLE_ASSISTANT, ROLE_USER, Turn, numbered_turns
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -66,6 +66,94 @@ class DayRowsTests(unittest.TestCase):
         rows = reader.day_rows([long_turn], text_limit=50)
         self.assertIn("已截断", rows[0]["text"])
         self.assertEqual(len(reader.day_rows([long_turn], text_limit=0)[0]["text"]), 500)
+
+    def test_favorite_marker_hidden_for_user_turns_only(self):
+        rows = reader.day_rows(
+            [
+                Turn(ts=BASE, text="这句要留着/", role=ROLE_USER, source="bus.memory"),
+                Turn(ts=BASE + 60, text="好呀*", role=ROLE_ASSISTANT, source="bus.memory"),
+            ],
+            text_limit=0,
+        )
+        self.assertEqual(rows[0]["text"], "这句要留着")
+        # 猫娘的话原样保留，句尾星号可能是她自己的语气符号
+        self.assertEqual(rows[1]["text"], "好呀*")
+
+
+class FavoriteMarkerTests(unittest.TestCase):
+    """句尾收藏口令：``/`` 收猫娘上一句，``*`` 收主人这一句，后面可跟数字。"""
+
+    def test_prev_and_self_marks(self):
+        self.assertEqual(
+            models.split_favorite_marker("留着这句/"),
+            models.FavoriteCue(models.FAVORITE_PREV, "留着这句", 1),
+        )
+        self.assertEqual(
+            models.split_favorite_marker("留着这句＊"),
+            models.FavoriteCue(models.FAVORITE_SELF, "留着这句", 1),
+        )
+        self.assertEqual(
+            models.split_favorite_marker("留着这句 / "),
+            models.FavoriteCue(models.FAVORITE_PREV, "留着这句", 1),
+        )
+
+    def test_count_means_nth_from_bottom(self):
+        cue = models.split_favorite_marker("那第三句/3")
+        self.assertEqual((cue.kind, cue.body, cue.count), (models.FAVORITE_PREV, "那第三句", 3))
+        # 全角数字也认；超上限按上限算
+        self.assertEqual(models.split_favorite_marker("那句＊２").count, 2)
+        self.assertEqual(models.split_favorite_marker("那句/999").count, models.FAVORITE_MAX_COUNT)
+
+    def test_marks_are_configurable(self):
+        marks = models.resolve_favorite_marks("收", "@")
+        self.assertEqual(
+            models.split_favorite_marker("留着这句收2", marks),
+            models.FavoriteCue(models.FAVORITE_PREV, "留着这句", 2),
+        )
+        self.assertEqual(
+            models.split_favorite_marker("我的这句@", marks).kind, models.FAVORITE_SELF
+        )
+        # 换过符号后，默认的 / 与 * 不再生效
+        self.assertIsNone(models.split_favorite_marker("留着这句/", marks))
+
+    def test_bad_marks_fall_back(self):
+        marks = models.resolve_favorite_marks("/", "/")
+        self.assertEqual((marks.prev, marks.own), ("/", "*"))
+        # 英文字母、数字、空串都不合法，回落默认；中文符号可以
+        self.assertEqual(models.clean_favorite_mark("a", "/"), "/")
+        self.assertEqual(models.clean_favorite_mark("3", "/"), "/")
+        self.assertEqual(models.clean_favorite_mark("", "*"), "*")
+        self.assertEqual(models.clean_favorite_mark("收", "/"), "收")
+
+    def test_plain_sentence_is_not_a_mark(self):
+        self.assertIsNone(models.split_favorite_marker("今天去看海"))
+        self.assertIsNone(models.split_favorite_marker(""))
+        # D:/ 这类路径与 **加粗** 的收尾不算收藏口令
+        self.assertIsNone(models.split_favorite_marker("打开 D:/"))
+        self.assertIsNone(models.split_favorite_marker("**重点**"))
+
+    def test_marker_only_sentence(self):
+        self.assertTrue(models.is_favorite_marker_only("／"))
+        self.assertTrue(models.is_favorite_marker_only("*"))
+        self.assertTrue(models.is_favorite_marker_only("/3"))
+        self.assertFalse(models.is_favorite_marker_only("留着这句/"))
+        self.assertEqual(models.strip_favorite_marker("留着这句/3"), "留着这句")
+        # 去掉后什么都不剩时保留原样，界面上不会变成空白
+        self.assertEqual(models.strip_favorite_marker("／"), "／")
+
+    def test_display_strip_follows_config(self):
+        """换成自定义符号后，章节/对话表的显示清洗也要跟着换。"""
+
+        try:
+            models.configure_favorite_marks("收", "@")
+            row = reader.turn_row(
+                1,
+                Turn(ts=BASE, text="留着这句收2", role=ROLE_USER, source="bus.memory"),
+                text_limit=0,
+            )
+            self.assertEqual(row["text"], "留着这句")
+        finally:
+            models.configure_favorite_marks()
 
 
 class FindTurnTests(unittest.TestCase):

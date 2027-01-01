@@ -26,9 +26,10 @@ import json
 import os
 import re
 import time
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any
 
 DIR_NAME = "daughter"
 CARD_FILE = "card.json"
@@ -131,7 +132,7 @@ class DaughterCard:
         }
 
     @classmethod
-    def from_mapping(cls, data: Any) -> "DaughterCard":
+    def from_mapping(cls, data: Any) -> DaughterCard:
         card = cls()
         if not isinstance(data, Mapping):
             return card
@@ -181,7 +182,7 @@ class DaughterState:
         }
 
     @classmethod
-    def from_mapping(cls, data: Any) -> "DaughterState":
+    def from_mapping(cls, data: Any) -> DaughterState:
         state = cls()
         if not isinstance(data, Mapping):
             return state

@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """分段写日记的提示词：前缀必须稳定（DeepSeek 缓存命中靠的就是逐字节相同）。"""
 
 from __future__ import annotations

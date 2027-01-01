@@ -689,6 +689,7 @@ class ScreeningRouter(PluginRouter):
                 timeout=min(float(plugin.cfg.llm_timeout_seconds or 60.0), 35.0),
                 temperature=float(plugin.cfg.llm_temperature or 0.4),
                 logger=plugin.logger,
+                pacer=getattr(plugin, "_llm_pacer", None),
             )
         body = review_mod.strip_model_text(text) if text else ""
         if body:

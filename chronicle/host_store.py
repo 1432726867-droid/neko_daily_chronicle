@@ -116,17 +116,88 @@ def parse_message_blob(blob: Any) -> tuple[str, str] | None:
 # ── 定位 ────────────────────────────────────────────────────────────
 
 
-def memory_root(user_data_root: Path | str | None) -> Path | None:
+def memory_root(user_data_root: Path | str | None, memory_dir: str = "") -> Path | None:
+    """宿主记忆根目录。
+
+    默认是 ``<用户数据根>/memory``；``memory_dir`` 给了就以它为准（绝对路径直接使用，
+    相对路径按用户数据根解析）——宿主的记忆目录不一定叫 memory，也不一定放在用户根下，
+    所以留一个配置口子，找不到就返回 ``None`` 让调用方静默跳过。
+    """
+
+    if str(memory_dir or "").strip():
+        root = Path(str(memory_dir).strip()).expanduser()
+        if not root.is_absolute():
+            if not user_data_root:
+                return None
+            root = Path(user_data_root) / root
+        return root if root.is_dir() else None
     if not user_data_root:
         return None
     root = Path(user_data_root) / MEMORY_DIR_NAME
     return root if root.is_dir() else None
 
 
-def find_character_stores(user_data_root: Path | str | None) -> list[Path]:
+def memory_dir_status(
+    user_data_root: Path | str | None, memory_dir: str = ""
+) -> dict:
+    """宿主记忆目录的定位结果 + 给人看的修复提示（诊断页与日志共用）。
+
+    返回 ``{configured, path, exists, characters, reason, hint}``；``hint`` 非空就说明
+    "现在抓不到宿主记忆"，文案里带实际找过的路径，省得排障时靠猜。
+    """
+
+    configured = str(memory_dir or "").strip()
+    root: Path | None
+    if configured:
+        candidate = Path(configured).expanduser()
+        if candidate.is_absolute() or not user_data_root:
+            root = candidate
+        else:
+            root = Path(user_data_root) / candidate
+    elif user_data_root:
+        root = Path(user_data_root) / MEMORY_DIR_NAME
+    else:
+        return {
+            "configured": configured,
+            "path": "",
+            "exists": False,
+            "characters": [],
+            "reason": "no_user_data_root",
+            "hint": "拿不到宿主用户数据根，定位不到记忆目录；请在插件配置 memory_store_root 填宿主 memory 目录的绝对路径。",
+        }
+    status: dict[str, Any] = {
+        "configured": configured,
+        "path": str(root),
+        "exists": root.is_dir(),
+        "characters": [],
+        "reason": "",
+        "hint": "",
+    }
+    if not status["exists"]:
+        status["reason"] = "not_found"
+        status["hint"] = (
+            f"找不到宿主记忆目录 {root}：确认宿主的 recent.json / time_indexed.db 放在哪一层，"
+            "然后在插件配置 memory_store_root 填上那一层（留空时默认 <用户数据根>/memory）。"
+        )
+        return status
+    for item in sorted(root.iterdir()):
+        if item.is_dir() and ((item / DB_FILE_NAME).is_file() or (item / RECENT_FILE_NAME).is_file()):
+            status["characters"].append(item.name)
+    if not status["characters"]:
+        status["reason"] = "no_character_store"
+        status["hint"] = (
+            f"宿主记忆目录 {root} 里没有角色存储（recent.json / time_indexed.db），"
+            "猫娘那半边对话与 system 备忘录都还读不到。"
+        )
+    return status
+
+
+def find_character_stores(
+    user_data_root: Path | str | None, memory_dir: str = ""
+) -> list[Path]:
     """列出可读的角色存储目录（含 recent.json 或 time_indexed.db）。"""
 
-    root = memory_root(user_data_root)
+    root = memory_root(user_data_root, memory_dir)
     if root is None:
         return []
     stores = []
@@ -174,10 +245,12 @@ def store_signature(store: Path) -> tuple[int, ...]:
     return tuple(values)
 
 
-def select_store(user_data_root: Path | str | None, wanted: str = "") -> Path | None:
+def select_store(
+    user_data_root: Path | str | None, wanted: str = "", memory_dir: str = ""
+) -> Path | None:
     """选一个角色存储：``wanted`` 指定名字，否则取最近活跃的那个。"""
 
-    stores = find_character_stores(user_data_root)
+    stores = find_character_stores(user_data_root, memory_dir)
     if not stores:
         return None
     if wanted:
@@ -260,16 +333,17 @@ SYSTEM_MEMO_MARK = "先前对话的备忘录"
 
 
 def read_system_memo(
-    user_data_root: Path | str | None, wanted: str = ""
+    user_data_root: Path | str | None, wanted: str = "", memory_dir: str = ""
 ) -> str | None:
     """读 ``<用户数据根>\\memory\\<角色>\\recent.json`` 里那条 ``system``
     "先前对话的备忘录"，返回其完整文本；没有则返回 ``None``。
 
     这是宿主自己生成的"先前对话的备忘录"，以 ``system`` 消息形式塞进最近上下文。
     官方插件 SDK 的总线拿不到它，只能直接读这个文件（读不到就静默跳过）。
+    ``memory_dir`` 用来覆盖记忆根目录（宿主换了位置时在配置里填）。
     """
 
-    store = select_store(user_data_root, wanted)
+    store = select_store(user_data_root, wanted, memory_dir)
     if store is None:
         return None
     path = store / RECENT_FILE_NAME
@@ -325,13 +399,14 @@ def read_active_store(
     limit: int = 200,
     since_ts: float | None = None,
     now: float | None = None,
+    memory_dir: str = "",
 ) -> tuple[list[Turn], dict]:
     """读取"当前角色"的存储，返回 ``(轮次, 状态信息)``。"""
 
     info: dict[str, Any] = {"root": str(user_data_root or ""), "stores": [], "used": "", "source": ""}
-    stores = find_character_stores(user_data_root)
+    stores = find_character_stores(user_data_root, memory_dir)
     info["stores"] = [store.name for store in stores]
-    store = select_store(user_data_root, wanted)
+    store = select_store(user_data_root, wanted, memory_dir)
     if store is None:
         return [], info
     info["used"] = store.name
@@ -346,6 +421,7 @@ __all__ = [
     "DB_TABLE",
     "RECENT_FILE_NAME",
     "find_character_stores",
+    "memory_dir_status",
     "memory_root",
     "parse_message_blob",
     "read_active_store",

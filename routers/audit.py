@@ -195,6 +195,7 @@ class AuditRouter(PluginRouter):
                         "%Y-%m-%d %H:%M:%S", time.localtime(float(item.get("ts") or 0))
                     ),
                     "day": item.get("day") or "",
+                    "target_day": item.get("target_day") or "",
                     "task": item.get("task") or "",
                     "prompt_tokens": item.get("prompt_tokens") or 0,
                     "cached_tokens": item.get("cached_tokens") or 0,

@@ -8,8 +8,10 @@ from __future__ import annotations
 import hashlib
 import re
 import time
+import unicodedata
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from typing import Any, Iterable, Mapping
+from typing import Any, NamedTuple
 
 ROLE_USER = "user"
 ROLE_ASSISTANT = "assistant"
@@ -51,6 +53,143 @@ def normalize_text(text: Any) -> str:
 
 def strip_urls(text: str) -> str:
     return _URL_RE.sub(" ", text or "")
+
+
+#: 句尾收藏符号的两种目标：收猫娘上一句 / 收主人这一句（全角自动认）。
+FAVORITE_PREV = "prev"
+FAVORITE_SELF = "self"
+DEFAULT_FAVORITE_PREV_MARK = "/"
+DEFAULT_FAVORITE_SELF_MARK = "*"
+#: 句尾数字最多认到第 99 条，避免手滑写个长数字把整段历史都翻一遍。
+FAVORITE_MAX_COUNT = 99
+
+
+@dataclass(frozen=True)
+class FavoriteMarks:
+    """收藏符号配置：默认 ``/`` 与 ``*``，可在插件配置里换成别的单字符。"""
+
+    prev: str = DEFAULT_FAVORITE_PREV_MARK
+    own: str = DEFAULT_FAVORITE_SELF_MARK
+
+    def prev_key(self) -> str:
+        return _mark_key(self.prev)
+
+    def own_key(self) -> str:
+        return _mark_key(self.own)
+
+
+class FavoriteCue(NamedTuple):
+    """一句里的收藏口令：``kind`` 收谁、``body`` 去掉口令后的原话、``count`` 从下往上第几条。"""
+
+    kind: str
+    body: str
+    count: int
+
+
+def _mark_key(mark: str) -> str:
+    """符号比对用的键：全角/半角统一成同一个（``＊`` 与 ``*`` 视为同一个符号）。"""
+
+    return unicodedata.normalize("NFKC", str(mark or "").strip())
+
+
+def clean_favorite_mark(value: Any, default: str) -> str:
+    """只接受一个非空白、非英文字母数字的字符；不合法就回落默认值。
+
+    中文符号（例如「收」）是允许的——句尾数字才是"从下往上第几条"，
+    所以数字与英文字母要排除，避免和正常文字、序号混在一起。
+    """
+
+    text = str(value or "").strip()
+    if len(text) != 1 or text.isspace() or (text.isascii() and text.isalnum()):
+        return default
+    return text
+
+
+def resolve_favorite_marks(prev: Any = None, own: Any = None) -> FavoriteMarks:
+    """把配置里的两个符号整理成一对合法且互不相同的符号。"""
+
+    left = clean_favorite_mark(prev, DEFAULT_FAVORITE_PREV_MARK)
+    right = clean_favorite_mark(own, DEFAULT_FAVORITE_SELF_MARK)
+    if left == right:
+        right = DEFAULT_FAVORITE_SELF_MARK
+        if left == right:
+            left = DEFAULT_FAVORITE_PREV_MARK
+    return FavoriteMarks(left, right)
+
+
+_ACTIVE_MARKS = FavoriteMarks()
+
+
+def configure_favorite_marks(prev: Any = None, own: Any = None) -> FavoriteMarks:
+    """插件启动/改配置时调用：解析与界面清洗共用同一套符号。"""
+
+    global _ACTIVE_MARKS
+    _ACTIVE_MARKS = resolve_favorite_marks(prev, own)
+    return _ACTIVE_MARKS
+
+
+def active_favorite_marks() -> FavoriteMarks:
+    """当前生效的收藏符号（未配置过就是默认的 ``/`` 与 ``*``）。"""
+
+    return _ACTIVE_MARKS
+
+
+def split_favorite_marker(text: Any, marks: FavoriteMarks | None = None) -> FavoriteCue | None:
+    """拆出句尾的收藏口令（``…／``、``…＊3``）；不是口令时返回 None。
+
+    只认句尾：符号后面可以跟数字，表示"从下往上数第几条"（``/3`` = 猫娘倒数第 3 句）。
+    形如 ``D:/`` 的路径（斜杠前是冒号）与 ``**加粗**`` 这类收尾不当作口令。
+    整句只有口令时 ``body`` 为空串，调用方据此判断"这句不入库"。
+    """
+
+    active = marks or _ACTIVE_MARKS
+    trimmed = str(text or "").rstrip()
+    if not trimmed:
+        return None
+    # 尾部数字（可选）：全角数字也认
+    end = len(trimmed)
+    while end > 0 and trimmed[end - 1].isdigit():
+        end -= 1
+    if end == 0:
+        return None
+    digits = trimmed[end:]
+    mark = trimmed[end - 1]
+    key = unicodedata.normalize("NFKC", mark)
+    body = trimmed[: end - 1].rstrip()
+    if key == active.prev_key():
+        if body.endswith((":", "：")):
+            return None  # D:/ 这类路径
+        kind = FAVORITE_PREV
+    elif key == active.own_key():
+        if body and _mark_key(body[-1]) == key:
+            return None  # **加粗** 的收尾
+        kind = FAVORITE_SELF
+    else:
+        return None
+    count = 1
+    if digits:
+        try:
+            count = int(unicodedata.normalize("NFKC", digits))
+        except ValueError:
+            count = 1
+        count = max(1, min(FAVORITE_MAX_COUNT, count))
+    return FavoriteCue(kind, body, count)
+
+
+def is_favorite_marker_only(text: Any, marks: FavoriteMarks | None = None) -> bool:
+    """整句只有收藏口令（``/``、``*``、``／2``）——这类口令不当作对话入库。"""
+
+    cue = split_favorite_marker(text, marks)
+    return cue is not None and not cue.body
+
+
+def strip_favorite_marker(text: str, marks: FavoriteMarks | None = None) -> str:
+    """显示用：去掉句尾收藏口令；去掉后什么都不剩就保留原样。"""
+
+    cue = split_favorite_marker(text, marks)
+    if cue is None or not cue.body:
+        return str(text or "")
+    return cue.body
 
 
 def local_day_key(ts: float | None = None) -> str:
@@ -218,7 +357,7 @@ class Turn:
         }
 
     @classmethod
-    def from_json(cls, data: Mapping[str, Any]) -> "Turn | None":
+    def from_json(cls, data: Mapping[str, Any]) -> Turn | None:
         if not isinstance(data, Mapping):
             return None
         text = data.get("text")

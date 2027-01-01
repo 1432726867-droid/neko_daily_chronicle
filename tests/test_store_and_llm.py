@@ -499,6 +499,101 @@ class RetryTests(unittest.TestCase):
         self.assertEqual(attempts, 1)
         self.assertEqual(len(calls), 1)
 
+    def test_rate_limit_does_not_retry_and_cools_down(self):
+        """429 不在本次调用里重试：只冷场，交给下一拍续跑。"""
+
+        calls = []
+
+        async def fake(endpoint, prompt, **kwargs):
+            calls.append(prompt)
+            return None, "http_error:429"
+
+        pacer = llm.RateLimiter()
+
+        async def run():
+            with mock.patch.object(llm, "achat_completion", fake):
+                return await llm.achat_completion_with_retry(
+                    mock.Mock(), "原始内容", attempts=3, retry_delay=0, pacer=pacer
+                )
+
+        text, reason, attempts = asyncio.run(run())
+        self.assertIsNone(text)
+        self.assertEqual(reason, "http_error:429")
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(pacer.in_cooldown())
+        self.assertGreater(pacer.remaining(), 0.0)
+
+    def test_pacer_blocks_requests_during_cooldown(self):
+        """冷场期内 acquire 直接返回 False，绝不发请求。"""
+
+        pacer = llm.RateLimiter(cooldown=60.0)
+        pacer.note_rate_limited(0.0)
+
+        async def run():
+            return await pacer.acquire()
+
+        self.assertFalse(asyncio.run(run()))
+
+    def test_pacer_honors_retry_after(self):
+        pacer = llm.RateLimiter(cooldown=60.0)
+        pacer.note_rate_limited(120.0)
+        self.assertGreater(pacer.remaining(), 100.0)
+        # 撞一次限流就把闸门收紧一档，避免一天里反复撞墙
+        self.assertGreater(pacer.min_interval, llm.RATE_LIMIT_MIN_INTERVAL)
+
+    def test_pacer_doubles_cooldown_on_repeated_limits(self):
+        """连续撞 429：冷场一档档加长（封顶 5 分钟），通了以后重新从宽开始。"""
+
+        pacer = llm.RateLimiter(cooldown=60.0)
+        pacer.note_rate_limited(0.0)
+        first = pacer.remaining()
+        pacer.note_rate_limited(0.0)
+        self.assertGreater(pacer.remaining(), first)
+        for _ in range(10):
+            pacer.note_rate_limited(0.0)
+        self.assertLessEqual(pacer.remaining(), llm.COOLDOWN_MAX_SECONDS + 1)
+        pacer.note_ok()
+        self.assertFalse(pacer.in_cooldown())
+        self.assertLess(pacer.remaining(), 1.0)
+
+    def test_max_tokens_passthrough(self):
+        seen = {}
+
+        async def fake(endpoint, prompt, **kwargs):
+            seen.update(kwargs)
+            return "内容", ""
+
+        async def run():
+            with mock.patch.object(llm, "achat_completion", fake):
+                return await llm.achat_completion_with_retry(
+                    mock.Mock(), "原始内容", attempts=1, max_tokens=321
+                )
+
+        text, _reason, _attempts = asyncio.run(run())
+        self.assertEqual(text, "内容")
+        self.assertEqual(seen.get("max_tokens"), 321)
+
+    def test_estimate_output_tokens_grows_with_input(self):
+        short = llm.estimate_output_tokens("短句")
+        long = llm.estimate_output_tokens("长句" * 2000)
+        self.assertGreaterEqual(short, 256)
+        self.assertLessEqual(long, 4096)
+        self.assertGreater(long, short)
+        # 改写类任务按比例收紧
+        self.assertLess(
+            llm.estimate_output_tokens("长句" * 2000, ratio=0.6),
+            llm.estimate_output_tokens("长句" * 2000),
+        )
+
+    def test_retry_after_header_is_parsed(self):
+        self.assertEqual(llm._retry_after_seconds({"Retry-After": "7"}), 7.0)
+        self.assertEqual(llm._retry_after_seconds({"Retry-After": "abc"}), 0.0)
+        self.assertEqual(llm._retry_after_seconds(None), 0.0)
+        self.assertEqual(
+            llm._retry_after_seconds({"Retry-After": "9999"}),
+            llm.MAX_RETRY_AFTER_SECONDS,
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

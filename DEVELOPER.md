@@ -7,7 +7,7 @@
 > 写明改了什么、为什么、影响哪些文件。别人靠这份记录才能接得上手。
 
 - 插件 ID / 目录名 / entry 包名：`neko_daily_chronicle`（三者必须一致）
-- 版本：`0.3.2`（改功能/改接口时递增）
+- 版本：`0.3.3`（改功能/改接口时递增）
 - 宿主：N.E.K.O（Electron 外壳 + 冻结的 Python 服务 `projectneko_server.exe`）
 - 插件服务器：默认 `http://127.0.0.1:48916`
 - 运行数据目录：`<用户数据根>/plugins/neko_daily_chronicle/data/`
@@ -269,6 +269,19 @@ python tools/package_plugin.py    # 同步源码 → 调宿主打包 → 校验�
 
 | 日期 | 版本 | 改动摘要 | 涉及文件 |
 | --- | --- | --- | --- |
+| 2027-01-01 | 0.3.3 | **发布 stable**：版本号 `0.3.2` → `0.3.3`，把 0.3.2 发布后（12-29 起）的改动收口为稳定版：礼物册、心愿单、句尾收藏符号、生日/纪念日胶囊续封、模型限流与成本治理（全局闸 + 429 冷场 + `max_tokens` 透传 + 备忘录本地聚类 + 日包随机开工 20 秒错峰 + 用量按请求发生日记账）、纯函数与只读层外迁；464 条单测、`check_plugin.py`、i18n 与 CI 同参数 Ruff 全过 | `plugin.toml`、`pyproject.toml`、`DEVELOPER.md`、`README.md`、`KNOWLEDGE.md` |
+| 2027-01-01 | 0.3.2（发布后） | **功能**：礼物册——`gift_enabled` 默认关，开启后猫娘能把主人给的东西记成一本册子。数据 `data/gifts.jsonl` 单文件追加、同 id 取最大 `version`（照 `memories.py`），三态 `draft`（本地扫出的草稿）/`confirmed`（主人手写或猫娘主动记）/`hidden`（软删，不参与朗读但占序号）；序号按 `(day, at, id)` 从早到晚固定编号，隐藏不让别的序号漂移。入口 `gift_list` / `gift_nudge` / `gift_add` / `gift_edit` / `gift_hide`，工具侧走 `chronicle` 的 `read_gift` / `write_gift`（`op=redeem` 兑现撒娇券）；日包在记忆卡之后加第 6 刀 `gifts_task` / `parse_gifts`（只加尾巴、不动 `SYSTEM` 与素材顺序，单日最多新增 3 件、每天只试一次）；`gift_chat_scan` 打开时由 `_scan_gifts` 在入库路径上用本地窄规则（给予动词 + 双人指向 + 可洗出的物件名）静默产草稿，不推送、不调模型；浏览页顶栏「相册合集」旁加「礼物」弹窗 | `chronicle/gifts.py`（新增）、`routers/gifts.py`（新增）、`chronicle/tasks.py`、`chronicle/text_parse.py`、`__init__.py`、`routers/config.py`、`static/index.html`、`config.schema.json`、`plugin.toml`、`config.example.toml`、`i18n/*.json`、`tests/test_gifts.py`（新增）、`KNOWLEDGE.md` |
+| 2027-01-01 | 0.3.2（发布后） | **功能**：心愿单——猫娘自己记下想和主人一起完成的大事，`data/wishes.json` 按档案各存一份（原子写盘复用 `store._atomic_write` / `_lock`）。只收「大一点的事」（日常亲昵和吃的直接拒绝），未达成上限 12 条、已达成打钩永久保留不删除；入口 `wish_list` / `wish_nudge` / `wish_add` / `wish_edit`，工具侧 `read_wish` / `write_wish` / `achieve_wish`；达成判定两条路——对话里出现「完成词 + 心愿关键词」由 `_scan_wishes` 本地自动打钩（关键词按连接词/标点切段，整串出现或覆盖 7 成即算），或猫娘自己调 `achieve` 补漏，全程不调模型；主人添加/修改不受每日一条与黑名单限制，只保留字数、去重与未达成上限约束 | `chronicle/wishes.py`（新增）、`routers/wishes.py`（新增）、`__init__.py`、`static/index.html`、`i18n/*.json`、`tests/test_wishes.py`（新增）、`KNOWLEDGE.md` |
+| 2027-01-01 | 0.3.2（发布后） | **功能**：句尾收藏符号——`/` 收猫娘上一句、`*` 收自己这一句，后面跟数字表示从下往上第几条（`/3`），全角数字也认；字符可在插件配置里改（`favorite_prev_mark` / `favorite_self_mark`）。解析在 `chronicle/models.py::FavoriteMarks / resolve_favorite_marks / clean_favorite_mark / split_favorite_marker / is_favorite_marker_only`（`D:/` 路径与 `**加粗**` 收尾不算口令），入口 `__init__.py::_handle_quick_favorite / _favorite_row` 是 L0、与档位无关，静默只写回忆录且重复收藏幂等；整句只有口令时 `_ingest` 拦下不入库；显示层（`reader.turn_row` / `chapter._render_turn` / `diary.build_transcript`）统一去掉口令 | `chronicle/models.py`、`chronicle/reader.py`、`chronicle/chapter.py`、`chronicle/diary.py`、`__init__.py`、`config.schema.json`、`plugin.toml`、`config.example.toml`、`static/index.html`、`tests/*` |
+| 2027-01-01 | 0.3.2（发布后） | **功能**：生日 / 纪念日胶囊每年续封——写入时带 `repeat_yearly`（浏览页勾「每年这一天」、工具 `repeat=true`），到期提醒成功后 `chronicle/capsule.py::roll_next_year` **本地**续封下一年一枚（正文/作者照抄，旧的那枚不改写，`repeat_from` 保证同一枚只续一次，2 月 29 日回落 2 月 28 日）；受 `capsule_repeat_enabled` 控制（默认关，关掉只当普通胶囊提醒一次） | `chronicle/capsule.py`、`__init__.py`、`static/index.html`、`config.schema.json`、`plugin.toml`、`config.example.toml`、`tests/test_capsule.py` |
+| 2027-01-01 | 0.3.2（发布后） | **成本/调度**：①`chronicle/llm.py` 加全局单闸——两次请求最小间隔 `RATE_LIMIT_MIN_INTERVAL` 2 秒，429 触发 `RATE_LIMIT_COOLDOWN_SECONDS` 60 秒冷场并按 `Retry-After` 与连续撞限流次数递增（60→120→240→300，封顶 5 分钟），冷场期内直接拒绝发送；②所有模型入口透传 `max_tokens`，整理类任务用 `estimate_output_tokens` 按输入长度动态给上限；③备忘录整理改「本地切句 + 重复聚类」——`plan_clusters` / `apply_clusters` 只在存在疑似重复簇时才提交模型合并，没重复不调模型，解析失败保留原备忘录；④日包开工时刻改 `_finalize_target_ts` 在 18 点后随机挑一刻（写进 `state.json`，当天不重掷），各刀之间按 `PACK_REQUEST_GAP_SECONDS` 20 秒错峰；⑤`llm_calls.jsonl` 记账口径改「按请求实际发生日」(`day`) + `target_day`，整理昨天数据的调用算今天 | `chronicle/llm.py`、`chronicle/memo.py`、`__init__.py`、`routers/audit.py`、`routers/config.py`、`static/index.html`、`tests/test_memo_sections.py`、`tests/test_store_and_llm.py`、`KNOWLEDGE.md` |
+| 2027-01-01 | 0.3.2（发布后） | **重构**：`__init__.py` 瘦身两步走——①纯函数外迁：口语解析/日期归一/日记与备忘录正文裁剪到 `chronicle/text_parse.py`，入口审计到 `chronicle/audit_hook.py`（安装点仍留在 `__init__.py` 且必须在 routers 导入之前）；②只读层外迁：图片目录/缩略图/base64/data-url/推送 part 到 `chronicle/imaging.py`，只读检索口播到 `chronicle/look.py`；`__init__.py` 保留同名再导出与 `_image_*` / `_look_*` 薄壳，`routers/` 与测试调用点不动；按域拆 mixin（第 3 步）评估后暂缓，决策写进 `KNOWLEDGE.md` §4 | `chronicle/text_parse.py`（新增）、`chronicle/audit_hook.py`（新增）、`chronicle/imaging.py`（新增）、`chronicle/look.py`（新增）、`__init__.py`、`routers/*`、`tests/*`、`KNOWLEDGE.md`、`AGENTS.md` |
+| 2027-01-01 | 0.3.2（发布后） | **功能**：调取记录时的日期补全改成「取最近一次」——`chronicle/text_parse.py::_prefer_past`。没写全的日期补出来后如果还在今天之后（今年/本月那次还没到、自然没有记录），就按缺省的层级往前退一格：缺年退一年（1 月说「10月13号」→ 去年 10 月 13 号）、只缺月退一个月（1 号说「13号」→ 上个月 13 号），退到的月份没有那天就取当月最后一天；写明年月的（「2026年10月13日」「今年12月」）不倒退。`_normalize_day_text` 的四个补全分支（「13号」「12月」「10月13号」「10-13」）全部改走它，`_reference_day` / `parse_love_diary_request` / 照片与引用口令随之生效；测试里的样例日期改为跟着"最近一次"走，跨年不再红 | `chronicle/text_parse.py`、`tests/test_xubai_l0.py`、`tests/test_entry_smoke.py`、`KNOWLEDGE.md`、`DEVELOPER.md` |
+| 2026-12-31 | 0.3.2（发布后） | **文档**：新增 §11「宿主模型请求上下文拼接（2026-11-02 构建核对）」——从 `projectneko_server.exe`（Nuitka 编译）抽文本常量还原宿主拼 prompt 的顺序（L0 稳定前缀 / L1 recent 历史 / L2 每回合注入块 / L3 用户句 + 工具 + 系统通知），记录注入块围栏与 NOTE 原文、记忆渲染预算（整段丢弃策略）、`CompressedRecentHistoryManager` 压缩规则（失败保留原文 / 硬上限丢最旧 / 分段 map-reduce）、插件推送与 `context_append` 通道，并给出本机实测缓存命中（主模型 69%）；末尾列 11 条对齐结论（前缀稳定、元说明、整块丢弃、保头保尾等）与"不要重复宿主记忆职责"的边界 | `DEVELOPER.md`、`KNOWLEDGE.md` |
+| 2026-12-31 | 0.3.2（发布后） | **文案/引导**：写日记的两条耳语提醒（`_handle_diary_intent` / `_handle_diary_moment`）从「想自己写就直接调用」的建议语气改成带可抄参数的指令——`action=write_diary、date=<当天>、text=<你写在纸上的正文>`，并把工具包装成「把这页纸塞进日记本」；提醒仍是 `whisper`（不额外催她答一轮），只在对话尾部多 30~60 token，不动工具描述、不破坏前缀缓存；代笔口令「<精灵名>帮我记」保留 | `__init__.py`、`DEVELOPER.md` |
+| 2026-12-31 | 0.3.2（发布后） | **功能/修复**：猫娘把日记写在对话里也会落盘。①新增 `_handle_catgirl_self_diary`——叙白提醒后（或主人吩咐动笔后）她自己写出正文时，只要出现动笔描写（`SELF_DIARY_PEN_HINTS`：笔尖/纸上/歪歪扭扭…）且正文以日期或「今天」开头（`SELF_DIARY_LEAD_RE`），就剥掉动作括号、按原样存成 `author=catgirl` 条目；当天已有同样内容则跳过，收录成功后关窗口，避免再被「叙白帮我记」代笔一次。②新增 `_handle_diary_pen_cue`——主人说「拿出纸笔写下这一刻」这类指令（`DIARY_PEN_CUES`）直接开 `DIARY_PEN_WINDOW`(300s) 收录窗口、同时打开代笔窗口，不再额外推提醒。排查结论：12-31 的日记没落盘是因为她只在聊天里写了正文（既没调 `chronicle` 工具、也没说「叙白帮我记」），旧逻辑没有第三条路径；缺失的那条已手动补进 `store.db` | `__init__.py`、`tests/test_xubai_l0.py`、`KNOWLEDGE.md`、`DEVELOPER.md` |
+| 2026-12-29 | 0.3.2（发布后） | **文案**：拾光「缺 Python」引导讲清楚三件事——①为什么不能复用猫娘自己的 Python（内核冻结解释器是精简版，画不了 Tk 窗口）；②装完再发一次 `#拾光` 即可、不用重启（每次都重新探测解释器）；③点「否」不影响使用，文字拾光兜底。`_catalog_reason_text` 与 `MessageBoxW` 文案同步，quickstart 补上自动探测顺序（`NEKO_WINDOW_PYTHON` → 官方安装 → PATH → 自带 `bandd`） | `__init__.py`、`docs/quickstart.md`、`KNOWLEDGE.md`、`DEVELOPER.md` |
+| 2026-12-29 | 0.3.2（发布后） | **文档/工具**：①`tools/check_plugin.py` 新增 `check_docs`——核对版本号（`plugin.toml` / `pyproject.toml` / `DEVELOPER.md` / `README.md`）、测试条数（README / KNOWLEDGE 六处声明，实际值用 `unittest` 收集，与 discover 同口径）、文件规模数字（`__init__.py`、`static/index.html`、`tests/*.py`、`plugin.toml`、`config.schema.json`、`chronicle/archive.py`、CSS 行号、`routers` / `chronicle` / `tools` 行数区间），不一致会在自检末尾报出来；②`AGENTS.md` 给「不要读 DEVELOPER/README」补上例外（走发布流程、改用户文案时允许读），并写明数字只改一处真相源；③`KNOWLEDGE.md` §4 登记 `docs/双开实测记录与桌面双猫娘方案.md` 为历史调研（不参与运行），并刷新各文件规模数字；④删除过期 `.codegraph/` 索引（11-27 生成，可重建） | `tools/check_plugin.py`、`AGENTS.md`、`KNOWLEDGE.md`、`DEVELOPER.md` |
 | 2026-12-29 | 0.3.2 | **发布 stable**：版本号 `0.3.1` → `0.3.2`，把 0.3.1 之后（12-23 起）的改动收口为稳定版：多角色档案、模型总闸与用量统计、备忘录抓取改造、女儿与叙白交互打磨、拾光开窗兜底；12-23 已记录的「女儿五维记忆」「日记来源统一」「发布指南重写」三条同属本次发布 | `plugin.toml`、`pyproject.toml`、`DEVELOPER.md`、`README.md`、`KNOWLEDGE.md` |
 | 2026-12-29 | 0.3.2 | **功能**：多角色档案——宿主切角色卡后各记各的、不串档。新增 `ArchiveRegistry`（角色名→目录、惰性建档、`safe_name`；默认档案＝插件 `data` 根目录，历史零迁移，缺 `archives.json` 时按 raw 里的 `host.store:<角色>` 反推），其它角色落在 `data/characters/<安全名>/`；`self.store` 改为按当前档案解析的属性，入库按 `turn.character` → `host.store:<角色>` → `meta.lanlan` → 当前角色 的顺序判定归属；水位、备忘录触发线、宿主签名等运行态按角色存 dict；图片按档案分层（`images/characters/<角色>/<日期>/`）；2026-12-28 升级演练（149 天 / 40895 条 / 134 章节 / 147 日记、store.db 字节数不变）前后完全一致 | `chronicle/archive.py`（新增）、`chronicle/store.py`、`chronicle/harvest.py`、`__init__.py`、`routers/*`、`static/index.html`、`tests/test_archive.py`（新增）、`tests/test_entry_smoke.py`、`KNOWLEDGE.md` |
 | 2026-12-29 | 0.3.2 | **成本/调度**：①新增模型总闸 `_llm_gate`（只在 18:00–21:00 动模型，手动入口 `_allow_manual_llm` 放行 1 小时，女儿不受限）；②启动/重载后 300 秒静默期 `_in_boot_quiet` 跳过 finalize / memo / backfill；③探活按「日期 + 模型」缓存，一天一次成功探活写进 `state.json::model_probe`，重载沿用、换端点/模型作废；④`data/llm_calls.jsonl` 增记 `ms` / `cache_miss_tokens` / `cost_cny`，浏览页「模型配置」弹窗内加「📊 模型用量」（按天花费，入口 `llm_usage`）；⑤历史补漏改 5 天一个周期、18–21 点补、一次最多补 5 天，`state.backfill_job.runs` 留最近 20 次 | `__init__.py`、`chronicle/config.py`、`routers/audit.py`、`routers/config.py`、`static/index.html`、`config.schema.json`、`plugin.toml`、`config.example.toml`、`tests/*` |
@@ -329,6 +342,250 @@ python tools/package_plugin.py    # 同步源码 → 调宿主打包 → 校验�
 
 ---
 
-## 11. 许可
+## 11. 附录：宿主模型请求上下文拼接（2026-11-02 构建核对）
+
+> 为什么放在这里：插件每天要替猫娘写备忘录、章节、日记，还要往她的上下文里推东西。这些行为的好坏取决于宿主怎么拼 prompt，所以把宿主的拼装规则固定成可查的结论。
+>
+> 取证对象：`D:\SteamLibrary\steamapps\common\n.e.k.o`（`app.asar` / `projectneko_server.exe` 均为 2026-11-02，Nuitka 单文件编译，无 `.py` 源码）。
+> 运行期样本：`D:\N.E.K.O\memory\YUI\*`、`config\token_usage.json`（截至 2026-12-31）。
+>
+> 方法：从二进制抽取全部可读文本常量（约 31.6 万条），用模块路径串（`main_logic\turn_context.py` 等）与 `<module …>` 标记切出每个模块的常量区，还原"模板原文 + 函数名 + 文档字符串"，再与落盘数据交叉验证。
+>
+> 可信度：模板原文、注入块名称与顺序、模块职责、函数名 = **逐字确认**；各预算常量的**具体数值** = 未知（编译期字面量，文本抽取拿不到），下称 `(值未知)`。
+
+### 11.1 一次请求的拼装顺序（结论先行）
+
+```text
+[system]  L0 稳定前缀
+          角色扮演总则（{name}/{master}/{capabilities}）
+          + 角色卡字段
+          + 「======{name}的长期记忆======」（persona / reflections 渲染）
+          + 改名记录等常驻小节
+          + 「先前对话的备忘录: {summary}」
+
+[system]  L1 历史（memory 服务的 recent.json，逐条原样搬入）
+          第 1 条固定是 system：「先前对话的备忘录: …」
+          之后是 ai / human 原始消息，AI 消息正文自带 [20261231 Thu 21:13] 时间戳
+
+[synthetic] L2 本回合注入块（turn context）
+          每块自带「======以下为X======」围栏 + 一条"这不是用户说的话"的 NOTE
+          顺序：参考知识 → 本轮参考 → 表达素材 → 相关往事 → 收尾「请直接回复用户的上一条消息。」
+          这些块不是塞进 system，而是作为合成消息挂在各自 anchor 消息之后
+
+[user]    L3 用户这一句
+
+附带：工具定义（@llm_tool 与宿主内建 recall_memory 等）
+      插件/任务通知 → 「======[系统通知] 来自{source}…======」（system 通道）
+```
+
+两条决定性设计：
+
+1. **易变内容绝不进 system 前缀**。每回合都变的检索结果被做成独立合成消息，锚定在触发它的那条用户消息之后（`main_logic/omni_offline_client/_turn_context.py::_with_resident_context` 文档串：*"``messages`` with each resident block right after its anchor"*）。这样 L0/L1 字节不变，前缀缓存才有效。
+2. **每块注入都自带元说明**。宿主从不把注入文本裸放进上下文，一定附一句"这不是用户说的话、不要提及这段参考本身"。插件推送省掉这句，猫娘就会把插件文本当主人原话。
+
+### 11.2 L0 系统提示（`config/prompts/prompts_sys.py`）
+
+```text
+你是一个角色扮演大师，并且能够{capabilities}。请按要求扮演以下角色（{name}）。当用户要求你执行对话外的实际操作（例如控制游戏、插件、设备、浏览器或电脑）时，除非本轮上下文已经给出系统/工具执行结果，否则只能简短说明会尝试…（抽取时被行宽截断）
+```
+
+- `{capabilities}` 动态拼接，三个候选：`operate a computer (mouse/keyboard control, opening apps, etc.)` / `perform browser automation (web search, form filling, etc.)` / `use installed plugins to complete specific tasks`。**宿主的 `user_plugin_enabled` 关掉时，"你能用插件"这句话根本不会出现在系统提示里**——插件能否被想到，取决于这个闸。
+- 长期记忆小节标题：`======{name}的长期记忆======`；另有 `我的改名记录` / `改名记录`（`{old_name}` → `{new_name}`）。
+- 会话续接收尾（语音 / 文字 / 群聊三态）：`======以上为前情概要。现在请{name}准备，即将开始用文字与{master}继续对话。======`
+- 语义记忆在本构建里是关的，占位文案 `（语义记忆已下线，暂无相关记忆片段。）`（`MEMORY_UNAVAILABLE_NOTICE`）——与本插件 0.3.1 删掉语义检索的方向一致。
+
+### 11.3 记忆渲染预算（`memory_server`，写进 L0）
+
+这段文档字符串是最重要的发现之一，原文：
+
+> `subjects` ORDER IS THE BUDGET PRIORITY. The renderer allocates the overall scoped gate (`SCOPED_RENDER_TOTAL_MAX_TOKENS`) strictly first-come-first-served down this list, and a subject that arrives after the gate has dropped below `SCOPED_RENDER_SUBJECT_MIN_TOKENS` loses its whole section — not a shortened version, the whole thing, **because half a persona reads to the model as a complete one**.
+
+| 常量 `(值未知)` | 作用 |
+| --- | --- |
+| `PERSONA_RENDER_MAX_TOKENS` | 单个 persona 实体渲染上限 |
+| `REFLECTION_RENDER_MAX_TOKENS` | 单条 impression / reflection 渲染上限 |
+| `SCOPED_RENDER_TOTAL_MAX_TOKENS` | 一次渲染的总闸 |
+| `SCOPED_RENDER_SUBJECT_MIN_TOKENS` | 剩余额度低于此值时，后续 subject **整段丢弃** |
+| `PERSONA_RENDER_PROTECTED_MAX_ENTRIES` / `PERSONA_RENDER_SUPPRESSED_MAX_ENTRIES` | 受保护条目 / "不要提"条目，**预算豁免**，额度用完也照渲染 |
+| `RECALL_RENDER_ENTRY_MAX_TOKENS` / `RECALL_RENDER_LINE_OVERHEAD_TOKENS` / `RECALL_RENDER_TOTAL_MAX_TOKENS` | 单条记忆 / 行开销 / 总闸 |
+
+另有一条不对称规则（外部 Markdown 导入注释）：**facts 池不设系统提示硬上限**（按需召回）；**persona 有硬上限**，必须先过一遍 LLM 融合再落盘，融合失败**不降级成逐条追加**（会撑爆池子），而是保留用户素材返回 `external_import_partial` 让前端重试。
+
+### 11.4 L1 历史与压缩（`CompressedRecentHistoryManager`）
+
+| 常量 `(值未知)` | 含义 |
+| --- | --- |
+| `RECENT_HISTORY_MAX_ITEMS` | recent 条数上限 |
+| `RECENT_COMPRESS_THRESHOLD_ITEMS` | 超过多少条触发压缩 |
+| `RECENT_SUMMARY_MAX_TOKENS` | 摘要本身上限 |
+| `RECENT_SUMMARY_STALE_HOURS` | 摘要多久后算过期需重压 |
+| `RECENT_PER_MESSAGE_MAX_TOKENS` | 单条消息进摘要前的上限 |
+| `RECENT_COMPRESS_INPUT_BUDGET_TOKENS` | 分段压缩时每段输入预算 |
+| `MEMORY_LLM_HARD_TIMEOUT_SECONDS` | 记忆类 LLM 硬超时 |
+| `MEMORY_THINKING_OUTPUT_MAX_TOKENS` | 整理输出额度（撞上限则本轮暂停解析） |
+
+行为要点（均有二进制日志文案佐证）：
+
+1. **分段 map-reduce**：`分段压缩：%d 条原始消息 → %d 段中间摘要`；按渲染后累计 token 切段（*"Split messages by rendered cumulative tokens, each ≤ RECENT_COMPRESS_INPUT_BUDGET_TOKENS"*），中间摘要再反复合并。
+2. **失败保留原文**：`摘要失败，跳过本轮压缩以保留原始历史`、`分段压缩失败，跳过本轮压缩`、`摘要连续失败，跳过本轮压缩`。**宁可没有摘要，也不破坏原始历史。**
+3. **硬上限兜底**：`历史超硬上限 %s token，丢弃最旧 %s 条未压缩原文以保证有界`（`enforce_hard_cap`）——唯一会真丢内容的路径，且只丢最旧的未压缩原文。
+4. **单条超长保头保尾**：`truncate_head_tail_tokens` + `_render_message_content`（*"head/tail-preserving truncation and role prefixes"*）。
+5. **锚点校验**：`压缩锚点失配，丢弃本轮摘要`、`压缩期间历史已被清空，丢弃本轮摘要`——并发冲突一律弃用摘要，不覆盖。
+6. **重试**：3 次 + 网络/429 指数退避（`⚠️ 遇到网络或429错误，等待 %s 秒后重试`）。
+7. **记忆整理（`review_history`）**：另一条 LLM 把历史整体重写并 splice 回去；`review 完成但 cutoff 失配` / `review 输出为空` 直接放弃，同样不破坏原文。
+
+真实 `recent.json`（本机 2026-12-31，18 条 / 6.4 KB）：
+
+```json
+[
+  {"type":"system","data":{"content":"先前对话的备忘录: 2026年12月31日晚，哥哥与猫娘YUI拼新家模型：…（约 1100 字）"}},
+  {"type":"ai","data":{"content":"[20261231 Thu 21:13]（被你抱得腰都软了…）那、那哥哥要给本喵好多好多小鱼干当奖励！"}},
+  {"type":"human","data":{"content":"（轻轻弹下你的额头）不要太贪心啦，写最重要的哦"}}
+]
+```
+
+注意：**AI 消息正文自带 `[20261231 Thu 21:13]`，human 消息不带**；备忘录是**独立 system 消息**排在历史最前，不混进 L0。
+
+### 11.5 L2 本回合注入（`config/prompts/prompts_turn_context.py` + `main_logic/turn_context.py`）
+
+| 块 | 围栏 | NOTE 原文（简体） |
+| --- | --- | --- |
+| 参考知识 | `======以下为参考知识======` | `系统根据用户上面这句话自动附上的参考，用户看不到，也不是用户说的话。它是按字面匹配找来的，可能和当前话题无关：无关的直接忽略，不要提起，也不要转述。不要提到这段参考本身。` |
+| 本轮参考 | `======以下为本轮参考======` | `系统根据用户上面这句话附上的参考，仅供参考；用户看不到，也不是用户说的话。不要提到这段参考本身。` |
+| 表达素材 | `======以下为表达素材======` | `可以参考的说法。用之前先看上下文合不合适；严禁复读：这段对话里你已经说过的话、用过的说法，不要再说一遍。` |
+| 相关往事 | `======以下为相关往事======` | `可能和这句话有关的往事，仅供参考。不要照搬下面的原文。` |
+| 收尾 | — | `请直接回复用户的上一条消息。` |
+
+管线常量（`config/turn_context_settings.py`，均 `(值未知)`）：
+
+```text
+TURN_CONTEXT_BUDGET_SECONDS                 整轮检索 deadline
+TURN_CONTEXT_MIN_REMAINING_SECONDS           剩余时间不足就不发起新 provider
+TURN_CONTEXT_QUERY_MAX_CHARS                 用哪段文本检索（用户这句话）
+TURN_CONTEXT_MAX_ITEMS_PER_KIND              每类条目数上限
+TURN_CONTEXT_ITEM_MAX_TOKENS                 单条上限
+TURN_CONTEXT_RESIDENT_KNOWLEDGE_MAX_TOKENS   常驻块总量上限
+TURN_CONTEXT_NAME_MIN_CJK_CHARS / _LATIN_CHARS   人名类术语最短长度（过短不检索）
+TURN_CONTEXT_RARE_TERM_MIN_CJK_CHARS / _MAX_DOCS 稀有词判定
+TURN_CONTEXT_DUAL_STEPS / _SEMANTIC_STEPS / _MEMORY_EXTRA_STEPS / _LEAD_STEPS  检索轮次
+TURN_CONTEXT_KNOWLEDGE_FLOOR / _MEMORY_FLOOR  两类最低保留额
+TURN_CONTEXT_CALIBRATION_PROBES / _MIN_SAMPLES / _BATCH  检索质量校准探针
+RECALL_MEMORY_TOOL_TIMEOUT_SECONDS / _BUDGET_MS  模型主动回忆工具的预算
+```
+
+调度语义：所有 provider 跑在**同一个 deadline** 下并行（*"Provider calls of one text turn, all under one deadline"*）；超时或被新回合顶掉就整块丢弃（`[%s] turn context dropped: turn superseded after %dms`）；常驻块超额丢最旧（`OmniOfflineClient: resident turn context over budget, dropped %d oldest block(s)`）。**宁可少给上下文，也不让回复迟到。**
+
+### 11.6 插件内容怎么进上下文
+
+1. **通知/推送**（`plugin/server/messaging/plane_bridge.py` → `proactive_bridge.py` → agent push），落系统通知模板：
+
+   ```text
+   ======[系统通知] 来自{source}的任务{status_phrase}，请{name}先用自然、简洁的口吻向{master}{action_phrase}，再恢复正常对话======
+   ======[系统通知] 来自{source}的新消息，请{name}先用自然、简洁的口吻根据内容回应{master}，再恢复正常对话======
+   ======[系统通知] 一条临时通知（内容已省略）======
+   ```
+
+2. **跨会话追加**（`main_logic/core/context_append.py`）：`_CONTEXT_APPEND_DEDUP_TTL_SECONDS`、`_CONTEXT_APPEND_DEDUP_MAX_ENTRIES`、`_CONTEXT_APPEND_SOURCE_MAX_TOKENS`、`_CONTEXT_APPEND_BARE_PRIME_SOURCES`；未投递的追加由 `_mark_pending_context_appends_delivered_in_start_prompt` 挂在 start prompt 里下次补投。
+
+### 11.7 工具面
+
+宿主内建 `recall_memory`（`RECALL_MEMORY_TOOL_*`），描述只有两句：
+
+```text
+回忆与当前对话相关的过往记忆。当你需要查阅之前的对话内容、用户偏好、过去发生的事情，或对当前话题缺少必要背景时调用此工具。
+query: 要回忆的关键词、问题或话题。用一两句话简洁概括…query 和 time 至少提供一个…
+time:  可选。把检索限定在某个时间段。只填 time（不填 query）就返回离那段时间最近的若干条记忆…
+```
+
+即"短描述 + 明确触发条件 + 参数二选一"，与本插件"工具描述只留触发词"的约定一致。工具结果里的图片只当轮可见，之后替换成占位符：`[工具 {tool_name} 返回的画面已从上下文移除；图片只在产生它的那一轮可见{recall_suffix}]`（`TOOL_IMAGE_HISTORY_PLACEHOLDER` + `TOOL_IMAGE_RECALL_HANDLE`、`TOOL_IMAGE_TURN_MAX_COUNT` / `_MAX_B64_BYTES`）。
+
+### 11.8 本机实测数据
+
+`config/token_usage.json`，2026-12-31：
+
+| 模型 | prompt tokens | 缓存命中 | 调用数 | 平均每次 prompt |
+| --- | --- | --- | --- | --- |
+| `doubao-seed-character-260628`（主对话） | 597,680 | 414,409（**69%**） | 204 | ≈ 2,930 |
+| `doubao-seed-2-0-mini-260428`（辅助） | 127,298 | 0（0%） | 183 | ≈ 695 |
+| `tts:free` | 0 | 0 | 820 | — |
+
+近 6 天主模型缓存命中率：63.8% / 58.7% / 54.1% / 53.9% / 57.2%。**宿主一半以上 prompt token 是复用前缀换来的**；任何插到前缀中间的内容（哪怕 100 字）都会让该点之后的缓存全废。
+
+记忆库规模（`D:\N.E.K.O\memory\YUI`）：`facts.json` 1,105 条 / 1.15 MB；`reflections.json` 2,492 条 / 9.35 MB；`persona.json` 6 个 subject / 64 KB；`recent.json` 18 条 / 6.4 KB；`events.ndjson` 5.8 MB。**真正进请求的记忆是预算裁剪后的极小一部分**，全量池子只在检索端。
+
+### 11.9 对本插件的结论（对齐项 / 不要做的事）
+
+对齐：
+
+1. **素材包前缀稳定**（已在做，建议升级为不变量）：同一天同一份 `raw/` 素材任意两次拼接的 SHA256 必须相同。任何"补一条旧素材""重排顺序"都会打断缓存。
+2. **推送自带元说明**：复用"这不是主人说的话"句式并放 `======以下为…======` 围栏内，否则猫娘会当主人原话复述。
+3. **超预算整块丢弃，不截半**：依据 11.3 的"half a persona reads to the model as a complete one"；预算不足就整块不出并注明"（本轮未提供）"。
+4. **单条超长保头保尾**（对齐 `truncate_head_tail_tokens`）：章节渲染、备忘录输入超单条上限时保头 + 保尾，不从中间硬切。
+5. **摘要失败保留原文**（现实现已符合）：与宿主"摘要失败，跳过本轮压缩以保留原始历史"同义，写在这里是为了防止后来人"优化"成覆盖写。
+6. **超长输入分段 map-reduce**：照 `RECENT_COMPRESS_INPUT_BUDGET_TOKENS` 分段整理再合并，而不是截断丢后半段。
+7. **时间戳格式对齐**：宿主给 AI 消息写 `[20261231 Thu 21:13]`，插件章节/日记里的时间标记用同一格式。
+8. **备忘录形态对齐**：单条、固定前缀 `先前对话的备忘录: `、可改写不可删除（宿主 review 提示里的硬约束），不要散成多条 system。
+
+不要做：
+
+9. **不要重复宿主的记忆职责**。宿主已覆盖 facts 抽取（importance 1–10、entity=master/neko/relationship、event_when 相对时间）、reflections 晋升、persona 渲染、recent 压缩、`recall_memory`、记忆整理。插件只做宿主没有的产物：当日章节、猫娘日记、时间胶囊、心愿单、放映厅。
+10. **插件图片不进模型上下文**：宿主对历史图片用占位符 + 召回 handle 控 token；插件图片只落盘 + 浏览页展示。
+11. **工具描述继续"短 + 触发词"**：与 `recall_memory` 写法一致；常驻只留 1 个 `chronicle`（action 分发），不要往回加工具。
+
+### 11.10 未解与后续验证
+
+1. **预算数值未知**：反推方式——设置页（`templates/model_manager.html`、`memory_browser.html`）若暴露滑杆默认值可直接抄；或观察 `recent.json` 条数的锯齿（涨到 N 触发压缩后回落）反推阈值。
+2. **L0 内部段落确切顺序未 100% 确认**：常量可达，拼接顺序在编译后的代码里。要钉死，把 provider base_url 临时指向本地代理跑一轮，落一份完整 payload。
+3. **版本漂移**：本附录对应 2026-11-02 构建；模板可能改，但模块划分（`turn_context` / `context_append` / `CompressedRecentHistoryManager`）是结构性的，宿主升级后重跑一次文本抽取即可核对。
+
+### 11.11 复核用原文（二进制偏移 → 文本）
+
+```text
+1d676a14  你是一个角色扮演大师。请按要求扮演以下角色（{name}）。
+1d677e5e  你是一个角色扮演大师，并且能够{capabilities}。请按要求扮演以下角色（{name}）。当用户要求你执行对话外的实际操作…
+1d68187c  先前对话的备忘录: {summary}
+1d681a18  先前对话的备忘录: 无。
+1d6853e7  系统根据用户上面这句话自动附上的参考，用户看不到，也不是用户说的话。它是按字面匹配找来的…
+1d6862a7  系统根据用户上面这句话附上的参考，仅供参考；用户看不到，也不是用户说的话。不要提到这段参考本身。
+1d686c3b  可以参考的说法。用之前先看上下文合不合适；严禁复读：这段对话里你已经说过的话、用过的说法，不要再说一遍。
+1d6876f3  可能和这句话有关的往事，仅供参考。不要照搬下面的原文。
+1d687b27  请直接回复用户的上一条消息。
+1d67ce52  ======[系统通知] 来自{source}的新消息，请{name}先用自然、简洁的口吻根据内容回应{master}，再恢复正常对话======
+1d684b6f  ======[系统通知] 一条临时通知（内容已省略）======
+1d68466c  [工具 {tool_name} 返回的画面已从上下文移除；图片只在产生它的那一轮可见{recall_suffix}]
+1d59ff74  （语义记忆已下线，暂无相关记忆片段。）
+1d5a051d  ======{name}的长期记忆======
+1d5cea8c  回忆与当前对话相关的过往记忆。当你需要查阅之前的对话内容…时调用此工具。
+1e33e39e  Render messages for summary LLM with head/tail-preserving truncation and role prefixes.
+1e33ed04  Split messages by rendered cumulative tokens, each ≤ RECENT_COMPRESS_INPUT_BUDGET_TOKENS.
+1e33fb27  token，丢弃最旧 %s 条未压缩原文以保证有界
+1deb482a  ``messages`` with each resident block right after its anchor
+1deb4497  OmniOfflineClient: resident turn context over budget, dropped %d oldest block(s)
+1d12c27c  Render only explicitly authorized persona/reflection subjects.（含 subjects 顺序即预算优先级说明）
+```
+
+相关模块索引：
+
+```text
+config/prompts/prompts_sys.py            系统提示总则、前情概要收尾、系统通知模板、截图描述
+config/prompts/prompts_turn_context.py   L2 四类块的围栏与 NOTE（TURN_CONTEXT_*）
+config/prompts/prompts_memory.py         记忆整理 / 压缩 / 事实抽取 / 回忆重排提示词
+config/prompts/prompts_tool.py           工具图片说明与占位符
+config/turn_context_settings.py          L2 管线全部预算与步数
+config/session_settings.py               会话级预算（含 SESSION_ARCHIVE_TRIGGER_TOKENS）
+main_logic/turn_context.py               一轮文本回合的 provider 并行 + 同一 deadline
+main_logic/core/turn_context.py          TurnContextMixin._collect_turn_context
+main_logic/core/turn.py                  回合管线、SESSION_ARCHIVE_TRIGGER_TOKENS
+main_logic/core/context_append.py        跨会话上下文追加（去重 TTL / 水位 / start prompt 补投）
+main_logic/omni_offline_client/_turn_context.py   常驻块挂 anchor、_with_resident_context、超预算丢最旧
+memory_server/*                          recent 压缩、facts、persona、reflections、review、渲染预算
+plugin/server/messaging/plane_bridge.py  插件 frame → 消息平面
+plugin/server/messaging/proactive_bridge.py  消息平面 → agent push（进系统通知）
+plugin/server/messaging/llm_tool_registry.py 插件 @llm_tool 注册表
+```
+
+---
+
+## 12. 许可
 
 MIT

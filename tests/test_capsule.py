@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import pathlib
 import shutil
 import unittest
@@ -101,6 +102,71 @@ class CapsuleTests(unittest.TestCase):
         path = self.root / "capsules" / "broken-file-1234.json"
         path.write_text("{not json", encoding="utf-8")
         self.assertEqual(capsule.list_all(self.store, today=TODAY), [])
+
+    def test_repeat_yearly_flag_is_public(self):
+        record, error = capsule.write(
+            self.store,
+            text="每年生日都说一句",
+            unlock_day=FUTURE,
+            author="master",
+            now=NOW,
+            repeat_yearly=True,
+        )
+        self.assertEqual(error, "")
+        self.assertTrue(record["repeat_yearly"])
+        self.assertTrue(capsule.list_all(self.store, today=TODAY)[0]["repeat_yearly"])
+
+    def test_next_year_day_handles_leap_day(self):
+        self.assertEqual(capsule.next_year_day("2027-05-20"), "2028-05-20")
+        self.assertEqual(capsule.next_year_day("2028-02-29"), "2029-02-28")
+        self.assertEqual(capsule.next_year_day("不是日期"), "")
+
+    def test_roll_next_year_copies_once(self):
+        record, _ = capsule.write(
+            self.store,
+            text="生日快乐",
+            unlock_day=FUTURE,
+            author="catgirl",
+            now=NOW,
+            repeat_yearly=True,
+        )
+        item, error = capsule.read(self.store, record["id"], today=FUTURE)
+        self.assertEqual(error, "")
+        rolled = capsule.roll_next_year(self.store, item, now=NOW)
+        self.assertIsNotNone(rolled)
+        self.assertEqual(rolled["unlock_day"], capsule.next_year_day(FUTURE))
+        self.assertTrue(rolled["repeat_yearly"])
+        # 同一枚源胶囊只续一次：重复提醒不会一年叠一枚
+        self.assertIsNone(capsule.roll_next_year(self.store, item, now=NOW))
+        self.assertEqual(len(capsule.list_all(self.store, today=FUTURE)), 2)
+
+    def test_roll_skips_plain_capsule(self):
+        record, _ = self._write()
+        item, _ = capsule.read(self.store, record["id"], today=FUTURE)
+        self.assertIsNone(capsule.roll_next_year(self.store, item, now=NOW))
+
+    def test_roll_skips_missed_years(self):
+        old = models.local_day_key(NOW - 3 * 365 * 86400)
+        path = self.root / "capsules" / "old-repeat-1234.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "id": "old-repeat-1234",
+                    "unlock_day": old,
+                    "author": "master",
+                    "text": "生日快乐",
+                    "repeat_yearly": True,
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        item, error = capsule.read(self.store, "old-repeat-1234", today=TODAY)
+        self.assertEqual(error, "")
+        rolled = capsule.roll_next_year(self.store, item, now=NOW)
+        self.assertIsNotNone(rolled)
+        # 好几年没开机也只会续出一枚未来日期，不会把过期的补一堆
+        self.assertGreater(rolled["unlock_day"], TODAY)
 
 
 if __name__ == "__main__":

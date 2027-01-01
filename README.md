@@ -6,7 +6,7 @@
 * 照片按天进图集，可写「图片记忆」、随时叫叙白发到聊天里；
 * 记忆卡把值得单独记住的事做成卡片，可固定、可归档、可让叙白按序号念出来；
 * 日记分两份：插件生成的**每日日记**（「爱妻日记」）和猫娘**自己写**的日记；
-* 另有时间胶囊、放映厅、拾光对话目录等围着同一份原始记录的功能。
+* 另有时间胶囊、心愿单、放映厅、拾光对话目录等围着同一份原始记录的功能。
 
 插件按 [N.E.K.O 插件开发文档](https://project-neko.online/zh-CN/plugins/) 编写，
 使用 `NekoPluginBase` + `@message` / `@timer_interval` / `@plugin_entry` / `@llm_tool` + 静态浏览页 UI。
@@ -165,6 +165,10 @@ python tools/package_plugin.py
 | `capsule_write` | 封存一枚时间胶囊（`text`、`unlock_date`） |
 | `capsule_list` | 列出时间胶囊；未到期的只回日期与字数（`limit`、`include_locked`） |
 | `capsule_read` | 打开已到期的胶囊（按 `id` 或 `date`） |
+| `wish_list` | 列出猫娘的心愿单；未实现的在前，已实现的打钩保留 |
+| `wish_nudge` | 随机挑一条未实现的心愿，用叙白的口吻递给她并告知还剩几条 |
+| `wish_add` | 主人直接往心愿单里添加一条（不受每天一条与小事限制） |
+| `wish_edit` | 主人修改一条心愿的文字（达成状态不变） |
 
 ### 静态浏览页（`static/index.html`）
 
@@ -193,6 +197,7 @@ http://127.0.0.1:48916/plugin/neko_daily_chronicle/ui/
 | `chronicle`（`action=write_capsule`） | 以猫娘口吻封存时间胶囊 |
 | `chronicle`（`action=read_capsule`） | 带日期打开那天到期的胶囊；不带日期列出全部 |
 | `chronicle`（`action=get_turn`） | 按日期+序号取一条对话原文 |
+| `chronicle`（`action=read_wish` / `write_wish` / `achieve_wish`） | 看心愿单 / 写心愿 / 给实现的心愿打钩 |
 
 为了节省 token，只注册这 1 个工具（按 `action` 分发）；检索、统计、拾光、放映厅、照片等能力
 放在插件入口层，由浏览页或其他插件调用（入口都标了 `agent_hidden`，不参与宿主 Agent 自动分派）。
@@ -208,6 +213,21 @@ http://127.0.0.1:48916/plugin/neko_daily_chronicle/ui/
 取消勾选 = 移出。收藏清单存到 ``data/memories.json``（内部状态，不生成可读文档）。
 浏览页的「⭐ 回忆录」页签直接列出收藏，点某条会跳到那天的对话并高亮它。
 想让她把某条收藏念给你听，直接说"把 2026-10-06 第 12 条念给我听"（走 ``chronicle`` 的 ``action=get_turn``）。
+
+聊天里也能直接收藏，句尾带一个符号即可（不打断对话、只收藏不取消）：
+
+| 你发的 | 收进回忆录的 |
+| --- | --- |
+| `这句要留着/` | 猫娘在这条消息之前说的最后一句 |
+| `那句给我记住/3` | 从下往上数，猫娘的第 3 句（不带数字 = 倒数第 1 句） |
+| `我今天很想你*` | 你自己刚发的这一句（只收 ``*`` 前面的内容） |
+| `刚才那句*2` | 从下往上数，你自己的第 2 句（这句本身算第 1 句） |
+
+两个符号都能在「🛠️ 插件配置 → 基本」里改（``favorite_prev_mark`` / ``favorite_self_mark``，
+各一个字符，不能是英文字母、数字或空格，两者不能相同）；全角 ``／``、``＊`` 与全角数字同样认，
+``D:/`` 这类路径与 ``**加粗**`` 的收尾不会被当成口令；``raw/`` 保留原样，章节、对话表与回忆录
+显示时自动去掉句尾口令（解析在 ``chronicle/models.py::split_favorite_marker``，L0 处理在
+``__init__.py::_handle_quick_favorite``）。
 
 ### 日记（第一人称 + 立即生成按钮）
 
@@ -286,7 +306,7 @@ N.E.K.O 的插件 SDK **没有**"让宿主模型帮我生成一段文字"的接�
 ## 测试与自检
 
 ```bash
-# 单元测试 + 端到端冒烟测试（352 个，全部只用标准库）
+# 单元测试 + 端到端冒烟测试（464 个，全部只用标准库）
 python -m unittest discover -s tests -t . -v
 
 # i18n key 与代码引用是否对得上
@@ -347,12 +367,12 @@ python tools/make_demo.py
 * 说明页与**静态浏览页**都被宿主接受：`warnings` 为空，
   `ui-info` 报告 `has_ui: true`、`ui_path: /plugin/neko_daily_chronicle/ui/`（该地址返回 200，
   含勾选框与回忆录页签）；
-* 作者已改为「随遇」、版本 0.3.2（打包 `payload_hash_verified=True`）；
+* 作者已改为「随遇」、版本 0.3.3（打包 `payload_hash_verified=True`）；
 * 真实采集已经工作：`raw/2026-10-06.jsonl` 里双方对话都在（抓到过 267 句），
   当天章节自动生成到 `chapters/2026-10-06.md`，编号与读取接口口径一致；
 * **回忆录**：`toggle_memory`/`memories` 入口在真机验证通过（收藏/取消/越界报错）；
 * **立即生成日记**：`generate_diary` 生成 356 字的猫娘第一人称日记（本地引擎、≤400 字）；
-* 352 个测试在本地 Python 3.12 下全部通过（含用替身 SDK 跑通整条入口链路的冒烟测试）。
+* 464 个测试在本地 Python 3.12 下全部通过（含用替身 SDK 跑通整条入口链路的冒烟测试）。
 
 ### 消息总线的角色信息（重要）
 

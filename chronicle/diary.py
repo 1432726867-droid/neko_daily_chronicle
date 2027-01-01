@@ -15,17 +15,20 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any
 
 from .chapter import scene_label
 from .models import (
     ROLE_ASSISTANT,
+    ROLE_UNKNOWN,
     ROLE_USER,
     Turn,
     format_span,
     numbered_turns,
     speaker_order,
+    strip_favorite_marker,
     strip_urls,
     visible_turns,
 )
@@ -633,7 +636,13 @@ def build_transcript(
         if not turn.text:
             continue
         speaker = turn.display_speaker(master_name=master, catgirl_name=catgirl)
-        text = turn.text.replace("\n", " ")
+        # 句尾收藏符号是给插件看的口令，别让它混进日记/备忘录的素材里
+        body = (
+            strip_favorite_marker(turn.text)
+            if turn.role in (ROLE_USER, ROLE_UNKNOWN)
+            else turn.text
+        )
+        text = body.replace("\n", " ")
         if per_turn_chars and len(text) > per_turn_chars:
             text = text[:per_turn_chars] + "…"
         rendered.append(f"{turn.clock} {speaker}：{text}")
@@ -862,7 +871,7 @@ def build_segment_task(
             f"全篇日记正文合计不超过 {total_chars} 字；每段都按分配到的字数写，超过总量就是不合格。"
         )
     if timeline:
-        lines.append("当天时间线（只作分界参考，你只负责第 %d 段）：" % index)
+        lines.append(f"当天时间线（只作分界参考，你只负责第 {index} 段）：")
         lines.extend(timeline)
     if hint:
         lines.append(f"你这一段对应的时间线：{hint}")

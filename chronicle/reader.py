@@ -12,10 +12,18 @@
 from __future__ import annotations
 
 import re
-from typing import Any, Iterable, Sequence
+from collections.abc import Iterable, Sequence
+from typing import Any
 
 from . import diary as diary_mod
-from .models import Turn, format_clock, numbered_turns
+from .models import (
+    ROLE_UNKNOWN,
+    ROLE_USER,
+    Turn,
+    format_clock,
+    numbered_turns,
+    strip_favorite_marker,
+)
 
 #: 单条正文在列表类结果里的最大长度（避免一次塞爆模型上下文）。
 LIST_TEXT_LIMIT = 400
@@ -41,8 +49,15 @@ def turn_row(
     catgirl_name: str = "猫娘",
     text_limit: int = LIST_TEXT_LIMIT,
 ) -> dict:
-    """一条记录的行表示（界面表格与工具返回值共用）。"""
+    """一条记录的行表示（界面表格与工具返回值共用）。
 
+    主人自己说的话去掉句尾收藏符号（``/``、``*``）：它们是给插件看的口令，
+    不必出现在对话表、检索结果和回忆录里；``raw/`` 里的原始记录不动。
+    """
+
+    text = turn.text
+    if turn.role in (ROLE_USER, ROLE_UNKNOWN):
+        text = strip_favorite_marker(text)
     return {
         "index": index,
         "date": turn.day,
@@ -50,7 +65,7 @@ def turn_row(
         "timestamp": round(float(turn.ts), 3),
         "role": turn.role,
         "speaker": turn.display_speaker(master_name=master_name, catgirl_name=catgirl_name),
-        "text": clamp_text(turn.text, text_limit),
+        "text": clamp_text(text, text_limit),
         "source": turn.source,
     }
 

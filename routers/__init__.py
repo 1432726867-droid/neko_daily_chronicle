@@ -13,10 +13,12 @@ from .catalog import CatalogRouter
 from .chronicle import ChronicleRouter
 from .config import ConfigRouter
 from .daughter import DaughterRouter
+from .gifts import GiftsRouter
 from .images import ImagesRouter
 from .memories import MemoriesRouter
 from .screening import ScreeningRouter
 from .search import SearchRouter
+from .wishes import WishesRouter
 
 __all__ = [
     "AuditRouter",
@@ -26,8 +28,10 @@ __all__ = [
     "ChronicleRouter",
     "ConfigRouter",
     "DaughterRouter",
+    "GiftsRouter",
     "ImagesRouter",
     "MemoriesRouter",
     "ScreeningRouter",
     "SearchRouter",
+    "WishesRouter",
 ]

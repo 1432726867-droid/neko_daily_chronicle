@@ -113,6 +113,46 @@ class HostStoreTests(unittest.TestCase):
         self.assertEqual(source, "recent.json")
         self.assertEqual([turn.role for turn in turns], [ROLE_USER, ROLE_ASSISTANT])
 
+    def test_memory_dir_override(self):
+        """宿主记忆不在 <根>/memory 时，用配置的目录照样能定位到角色存储。"""
+
+        custom = self.root / "另一个位置" / "记忆库"
+        custom.mkdir(parents=True)
+        (self.root / "memory" / "YUI").rename(custom / "YUI")
+
+        self.assertEqual(host_store.find_character_stores(self.root), [])
+        self.assertIsNone(host_store.select_store(self.root))
+        # 绝对路径
+        stores = host_store.find_character_stores(self.root, str(custom))
+        self.assertEqual([store.name for store in stores], ["YUI"])
+        self.assertEqual(host_store.select_store(self.root, "", str(custom)).name, "YUI")
+        # 相对用户数据根的路径
+        self.assertEqual(
+            host_store.select_store(self.root, "YUI", "另一个位置/记忆库").name, "YUI"
+        )
+        # 填了不存在的目录：安静返回空，不炸
+        self.assertEqual(host_store.find_character_stores(self.root, "nope"), [])
+
+    def test_memory_dir_status_hints_when_missing(self):
+        """诊断页/日志用的定位结果：找不到目录要说清找过哪、怎么修。"""
+
+        ok = host_store.memory_dir_status(self.root)
+        self.assertTrue(ok["exists"])
+        self.assertEqual(ok["characters"], ["YUI"])
+        self.assertEqual(ok["hint"], "")
+
+        missing = host_store.memory_dir_status(self.root, "没有这个目录")
+        self.assertFalse(missing["exists"])
+        self.assertEqual(missing["reason"], "not_found")
+        self.assertIn("memory_store_root", missing["hint"])
+        self.assertIn("没有这个目录", missing["hint"])
+
+        empty = self.root / "空记忆库"
+        empty.mkdir()
+        blank = host_store.memory_dir_status(self.root, str(empty))
+        self.assertEqual(blank["reason"], "no_character_store")
+        self.assertIn("没有角色存储", blank["hint"])
+
     def test_select_store_prefers_newest(self):
         build_memory_root(self.root, {"花蕾": [human("另一个角色")]})
         old = self.root / "memory" / "YUI" / "time_indexed.db"

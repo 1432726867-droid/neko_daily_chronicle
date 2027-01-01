@@ -17,8 +17,9 @@ import json
 import sqlite3
 import threading
 import time
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any
 
 MEMO_PREFIX = "备忘录-"
 TITLE_PREFIX = "章节标题-"

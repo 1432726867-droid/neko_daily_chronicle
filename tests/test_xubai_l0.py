@@ -12,16 +12,21 @@ import time
 import unittest
 from unittest import mock
 
+from chronicle import wishes as wishes_mod
 from chronicle.models import Turn, visible_turns
 from tests.test_entry_smoke import (
     PLUGIN_MODULE,
     _FakeBus,
     _FakeCtx,
+    latest_past_day,
+    latest_past_month_day,
     make_temp_dir,
     today,
 )
 
-DAY = "2026-10-10"
+# 「10月10日」这类说法由 `_normalize_day_text` 补全：今年的还没到就落到去年那次，
+# 所以样例日期跟着"最近一次的 10 月 10 日"走，跨年也不会和解析结果对不上。
+DAY = latest_past_day(10, 10)
 
 
 def _ts(day: str, hhmm: str = "12:00") -> float:
@@ -120,6 +125,20 @@ class XubaiL0Tests(unittest.TestCase):
         self.assertEqual(result["turn_reference"]["day"], DAY)
         self.assertIn("好呀，我们去看油菜花", self._last_text())
         self.assertNotIn("今天的第二条", self._last_text())
+
+    # 1.5 心愿单：猫娘能自己读回来（read_wish），不必等叙白递送
+    def test_tool_read_wish_lists_items(self):
+        self._boot()
+        wishes_mod.write(self.plugin.store, "想去海边玩")
+        wishes_mod.write(self.plugin.store, "想要一个秋千", author="master")
+        result = asyncio.run(self.plugin.tool_read_wish())
+        self.assertTrue(result["found"])
+        self.assertIn("想去海边玩", result["spoken"])
+        self.assertIn("想要一个秋千", result["spoken"])
+        hit = asyncio.run(self.plugin.tool_read_wish(text="海边"))
+        self.assertEqual(hit["count"], 1)
+        self.assertIn("想去海边玩", hit["spoken"])
+        self.assertNotIn("想要一个秋千", hit["spoken"])
 
     # 2. 「你想起10月10日第13条」→ 无【叙白】前缀、不含叙白
     def test_remember_cue_no_prefix(self):
@@ -410,11 +429,10 @@ class XubaiL0Tests(unittest.TestCase):
     # 拿照片口令：「叙白把12月18号 第一张照片拿出来」→ 把那张图连话一起发到聊天里
     def test_photo_request_parse_and_l0_send(self):
         parse = PLUGIN_MODULE.parse_photo_request
-        y = time.strftime("%Y")
-        self.assertEqual(parse("叙白把12月18号 第一张照片拿出来", "叙白"), (f"{y}-12-18", "第一张"))
+        self.assertEqual(parse("叙白把12月18号 第一张照片拿出来", "叙白"), (latest_past_day(12, 18), "第一张"))
         self.assertEqual(parse("把最后一张照片发给我", "叙白"), ("", "最后一张"))
-        self.assertEqual(parse("叙白12月18号照片拿出来", "叙白"), (f"{y}-12-18", ""))
-        self.assertEqual(parse("第一张照片，12月18号的，拿出来", "叙白"), (f"{y}-12-18", "第一张"))
+        self.assertEqual(parse("叙白12月18号照片拿出来", "叙白"), (latest_past_day(12, 18), ""))
+        self.assertEqual(parse("第一张照片，12月18号的，拿出来", "叙白"), (latest_past_day(12, 18), "第一张"))
         # 不误伤：普通聊照片、没动作词、没照片词
         self.assertIsNone(parse("这张照片真好看呀", "叙白"))
         self.assertIsNone(parse("你发的照片真好看", "叙白"))
@@ -580,28 +598,28 @@ class XubaiL0Tests(unittest.TestCase):
     # 精灵名可改：改成「小兔」后只认「小兔」，不再认「叙白」
     def test_named_bare_reference_custom_spirit_name(self):
         parse = PLUGIN_MODULE.parse_turn_reference
-        y = time.strftime("%Y")
-        m = time.strftime("%m")
-        self.assertEqual(parse("小兔12月14号115条", "小兔"), (f"{y}-12-14", "第115条"))
+        self.assertEqual(parse("小兔12月14号115条", "小兔"), (latest_past_day(12, 14), "第115条"))
         self.assertIsNone(parse("叙白12月14号115条", "小兔"))
-        # 只写「14号」→ 本月14号
-        self.assertEqual(parse("小兔14号115条", "小兔"), (f"{y}-{m}-14", "第115条"))
+        # 只写「14号」→ 本月14号（本月还没到就是上个月14号）
+        self.assertEqual(parse("小兔14号115条", "小兔"), (latest_past_month_day(14), "第115条"))
 
-    # 日期没写全：缺年→今年，缺月→本月，缺日→当日
+    # 日期没写全：缺年→今年，缺月→本月，缺日→当日；补出来还没到就往前退一格
     def test_partial_date_completion_order(self):
         norm = PLUGIN_MODULE._normalize_day_text
         today_s = time.strftime("%Y-%m-%d")
-        year_s = time.strftime("%Y")
-        month_s = time.strftime("%m")
-        self.assertEqual(norm("12月14号"), f"{year_s}-12-14")
-        self.assertEqual(norm("14号"), f"{year_s}-{month_s}-14")
-        self.assertEqual(norm(f"{year_s}年12月"), f"{year_s}-12-{time.strftime('%d')}")
+        now = time.localtime()
+        year_s = f"{now.tm_year:04d}"
+        self.assertEqual(norm("12月14号"), latest_past_day(12, 14))
+        self.assertEqual(norm("14号"), latest_past_month_day(14))
+        # 写明年份就照写的算，不因"还没到"倒退
+        self.assertEqual(norm(f"{year_s}年12月"), f"{year_s}-12-{now.tm_mday:02d}")
+        self.assertEqual(norm(f"{now.tm_year + 1}年10月13日"), f"{now.tm_year + 1}-10-13")
         self.assertEqual(norm("今年"), today_s)
         self.assertEqual(norm("本月"), today_s)
         self.assertEqual(norm("当日"), today_s)
         # 引用解析里同样生效
         parse = PLUGIN_MODULE.parse_turn_reference
-        self.assertEqual(parse("叙白14号115条", "叙白"), (f"{year_s}-{month_s}-14", "第115条"))
+        self.assertEqual(parse("叙白14号115条", "叙白"), (latest_past_month_day(14), "第115条"))
         # 「叙白115条」没写日期 → 空串，交给调用处落到当日
         self.assertEqual(parse("叙白115条", "叙白"), ("", "第115条"))
 
@@ -615,25 +633,22 @@ class XubaiL0Tests(unittest.TestCase):
         )
         self.plugin._turns_cache.clear()
 
-    # 写日记提醒只说一句，不再把最近原话塞进她的上下文
+    # 约定/誓言这类时刻不再由叙白开口催：写不写由她自己判断（触发条件常驻工具描述）
     def test_diary_nudge_has_no_material(self):
         self._boot()
         self._seed_today()
-        self.plugin._diary_moment_at = 0.0
+        pushed_before = len(self.plugin.pushed)
         result = self.plugin._route_chat_turn(
             [Turn(ts=time.time(), text="我们约定好了，永远都不许反悔", role="user")]
         )
-        self.assertIsNotNone(result.get("diary_moment"))
-        body = self._last_text()
-        self.assertNotIn("素材我替你收好了", body)
-        self.assertIn("帮我记", body)
+        self.assertIsNone(result.get("diary_moment"))
+        self.assertEqual(len(self.plugin.pushed), pushed_before)
 
     # 她回一句「帮我记」：叙白照她上一句原话代笔，可见性跟随当天最后一条
     def test_catgirl_record_writes_quoted_line(self):
         self._boot()
         self._seed_today()
         self.plugin.store.append_cat_diary(today(), "她先前写的私密那条", visibility="private")
-        self.plugin._diary_moment_at = time.time()
         result = self.plugin._route_chat_turn(
             [Turn(ts=time.time(), text="叙白，帮我记一下「永远都不许不喜欢我」", role="assistant")]
         )
@@ -645,24 +660,110 @@ class XubaiL0Tests(unittest.TestCase):
         self.assertEqual(entry["author_name"], "叙白")
         self.assertEqual(entry["visibility"], "private")
 
-    # 没点名时取她上一句；窗口外、已有同样内容都不代笔
+    # 代笔只看这句话本身：不再依赖「叙白刚催过」的窗口；同内容不重复写
     def test_catgirl_record_guards(self):
         self._boot()
         self._seed_today()
         spoken = Turn(ts=time.time(), text="叙白帮我记一下刚才那句吧", role="assistant")
-        # 窗口外（叙白没提醒过）不认这句
+        # 没有任何催促痕迹也认这句：判定依据是代笔口令本身
         self.plugin._diary_intent_at = 0.0
-        self.plugin._diary_moment_at = 0.0
-        self.assertIsNone(self.plugin._route_chat_turn([spoken]).get("spirit_diary_record"))
-        # 窗口内：取她上一句原话
-        self.plugin._diary_moment_at = time.time()
         result = self.plugin._route_chat_turn([spoken])
         self.assertEqual(result["spirit_diary_record"]["content"], "好呀，我们去看油菜花")
-        # 同样内容已在当天日记里 → 不重复写（代写成功会关窗口，这里重新开）
-        self.plugin._diary_moment_at = time.time()
+        # 同样内容已在当天日记里 → 不重复写
         again = self.plugin._route_chat_turn([spoken])
         self.assertTrue(again["spirit_diary_record"].get("suppressed"))
         self.assertEqual(len(self.plugin.store.cat_diary_entries(today())), 1)
+
+    # 她说「快说“叙白帮我记”」时，引号里是命令本身，不能当成日记内容写进日记
+    def test_catgirl_record_ignores_command_quote(self):
+        self._boot()
+        self._seed_today()
+        self.plugin.store.append_turns(
+            [Turn(ts=time.time() - 5, text="好呀，答应你每天都陪你唱歌", role="user")]
+        )
+        self.plugin._turns_cache.clear()
+        self.plugin._diary_intent_at = time.time()
+        result = self.plugin._route_chat_turn(
+            [Turn(ts=time.time(), text="（晃着勾住你的手）哥哥，快说“叙白帮我记”！", role="assistant")]
+        )
+        record = result.get("spirit_diary_record")
+        self.assertTrue(record and record["written"], record)
+        self.assertNotIn("帮我记", record["content"])
+        self.assertEqual(record["content"], "好呀，答应你每天都陪你唱歌")
+
+    # 她自己把正文写在对话里（提到笔/纸 + 日期开头）→ 直接收录
+    def test_self_written_diary_captured_after_nudge(self):
+        self._boot()
+        self._seed_today()
+        self.plugin._diary_intent_at = time.time()
+        line = "（笔尖在纸上游走，写得歪歪扭扭）今天和哥哥拼新家模型，说要一辈子不分开，超幸福喵！"
+        result = self.plugin._route_chat_turn(
+            [Turn(ts=time.time(), text=line, role="assistant")]
+        )
+        record = result.get("self_diary")
+        self.assertTrue(record and record["written"], record)
+        self.assertEqual(record["content"], "今天和哥哥拼新家模型，说要一辈子不分开，超幸福喵！")
+        entry = self.plugin.store.cat_diary_entries(today())[-1]
+        self.assertEqual(entry["author"], "catgirl")
+        # 同内容再来一次（重新开窗口）不重复写
+        self.plugin._diary_intent_at = time.time()
+        again = self.plugin._route_chat_turn(
+            [Turn(ts=time.time() + 1, text=line, role="assistant")]
+        )
+        self.assertTrue(again.get("self_diary", {}).get("suppressed"), again)
+        self.assertEqual(len(self.plugin.store.cat_diary_entries(today())), 1)
+
+    # 没有动笔描写时，光说「今天……」只是聊天，不能当成日记收录
+    def test_self_written_diary_needs_pen_narration(self):
+        self._boot()
+        self._seed_today()
+        self.plugin._diary_intent_at = time.time()
+        result = self.plugin._route_chat_turn(
+            [Turn(ts=time.time(), text="今天好开心呀，和哥哥一起去公园看花喵～", role="assistant")]
+        )
+        self.assertIsNone(result.get("self_diary"))
+        self.assertEqual(self.plugin.store.cat_diary_entries(today()), [])
+
+    # 主人说「拿出纸笔写下这一刻」→ 开收录窗口，她随后写在纸上的正文直接入日记
+    def test_master_pen_cue_arms_capture(self):
+        self._boot()
+        self._seed_today()
+        armed = self.plugin._route_chat_turn(
+            [Turn(ts=time.time(), text="拿出纸笔，把这一刻写下来吧", role="user")]
+        )
+        self.assertTrue(armed.get("diary_pen", {}).get("armed"), armed)
+        line = "（笔尖沙沙响，歪歪扭扭）和哥哥拼新家模型，额头碰额头，说要一辈子不分开，超幸福喵！"
+        result = self.plugin._route_chat_turn(
+            [Turn(ts=time.time() + 1, text=line, role="assistant")]
+        )
+        record = result.get("self_diary")
+        self.assertTrue(record and record["written"], record)
+        self.assertIn("额头碰额头", record["content"])
+        self.assertEqual(self.plugin.store.cat_diary_entries(today())[-1]["author"], "catgirl")
+
+    # 「拿出纸笔」窗口只有 5 分钟：过了就不再认她随手写的句子
+    def test_master_pen_window_expires(self):
+        self._boot()
+        self._seed_today()
+        self.plugin._diary_pen_at = time.time() - 3600
+        self.plugin._diary_intent_at = self.plugin._diary_pen_at
+        result = self.plugin._route_chat_turn(
+            [Turn(ts=time.time(), text="（歪歪扭扭）和哥哥拼新家模型，说要一辈子不分开喵！", role="assistant")]
+        )
+        self.assertIsNone(result.get("self_diary"))
+
+    # 心愿：主人说「那写吧」时，只纠正「答应了但没写」，不再教她调哪个 action
+    def test_wish_write_now_pushes_directive(self):
+        self._boot()
+        self.plugin._wish_context_at = time.time()
+        result = self.plugin._route_chat_turn(
+            [Turn(ts=self.now, text="那写吧，老婆想做的事情都可以写哦", role="user", speaker="")]
+        )
+        self.assertIn("wish_write", result)
+        body = self._last_text()
+        self.assertIn("还没", body)
+        self.assertNotIn("write_wish", body)
+        self.assertNotIn("只在嘴上答应不算数", body)
 
 
 if __name__ == "__main__":

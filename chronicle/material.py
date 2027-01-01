@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """一天一份「素材包」：所有模型任务共用同一段逐字节稳定的前缀。
 
 DeepSeek 的前缀缓存按**字节**匹配，命中部分按缓存价计费。要做到
@@ -16,7 +15,8 @@ from __future__ import annotations
 
 import hashlib
 import pathlib
-from typing import Any, Sequence
+from collections.abc import Sequence
+from typing import Any
 
 from . import diary as diary_mod
 

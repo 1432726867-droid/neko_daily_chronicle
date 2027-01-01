@@ -48,13 +48,23 @@ class CapsuleRouter(PluginRouter):
                         default="解锁日期（YYYY-MM-DD，或今天/明天/后天）",
                     ),
                 },
+                "repeat_yearly": {
+                    "type": "boolean",
+                    "description": tr(
+                        "fields.capsuleRepeat",
+                        default="是否每年重复（生日 / 纪念日）：到期提醒完自动续封下一年的一枚",
+                    ),
+                    "default": False,
+                },
             },
             "required": ["text", "unlock_date"],
         },
-        llm_result_fields=["id", "unlock_day", "chars", "locked"],
+        llm_result_fields=["id", "unlock_day", "chars", "locked", "repeat_yearly"],
         metadata={"agent_hidden": True, "agent_exposed": False, "llm_exposed": False},
     )
-    async def entry_capsule_write(self, text: str = "", unlock_date: str = "", **_):
+    async def entry_capsule_write(
+        self, text: str = "", unlock_date: str = "", repeat_yearly: bool = False, **_
+    ):
         plugin = self.main_plugin
         if plugin.store is None:
             return Err(SdkError("插件尚未初始化完成"))
@@ -62,7 +72,11 @@ class CapsuleRouter(PluginRouter):
         if not day:
             return Err(SdkError("解锁日期格式应为 YYYY-MM-DD，或今天/明天/后天"))
         record, error = capsule_mod.write(
-            plugin.store, text=text, unlock_day=day, author="master"
+            plugin.store,
+            text=text,
+            unlock_day=day,
+            author="master",
+            repeat_yearly=bool(repeat_yearly),
         )
         if record is None:
             return Err(SdkError(_write_error_text(error)))

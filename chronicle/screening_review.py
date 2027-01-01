@@ -7,7 +7,8 @@
 from __future__ import annotations
 
 import time
-from typing import Any, Sequence
+from collections.abc import Sequence
+from typing import Any
 
 from . import diary as diary_mod
 from .models import Turn, format_clock, format_span

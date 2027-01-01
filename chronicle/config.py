@@ -7,13 +7,15 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any, Mapping
+from typing import Any
 
 from .catalog import QUOTE_FOOTER as _QUOTE_FOOTER
 from .catalog import TOPIC_FOOTER as _TOPIC_FOOTER
 from .catalog import TOPIC_LEAD as _TOPIC_LEAD
 from .diary import MOODS as _DIARY_MOODS
+from .models import resolve_favorite_marks
 
 #: 运行配置里允许出现的两个段名，前者优先。
 SECTION_NAMES = ("chronicle", "neko_daily_chronicle")
@@ -111,6 +113,8 @@ class ChronicleConfig:
     #: 时间胶囊到期提醒：默认每天指定时刻后检查一次，只把提醒递给猫娘。
     capsule_notify_enabled: bool = True
     capsule_notify_hour: int = 9
+    #: 生日 / 纪念日胶囊：开着才把「每年」胶囊到期后自动续封下一年
+    capsule_repeat_enabled: bool = False
 
     # 章节编排
     scene_gap_minutes: int = 30
@@ -219,6 +223,9 @@ class ChronicleConfig:
     read_host_memory_store: bool = True
     memory_store_limit: int = 200
     memory_store_character: str = ""
+    # 宿主记忆根目录（放 recent.json / time_indexed.db 的那一层）。留空 = <用户数据根>/memory；
+    # 宿主换了位置或目录名不叫 memory 时在这里填，抓备忘录/补录都跟着走。
+    memory_store_root: str = ""
     compile_on_startup: bool = True
     startup_backfill_days: int = 3
     finalize_enabled: bool = True
@@ -245,8 +252,16 @@ class ChronicleConfig:
     spirit_auto_reply: bool = False
     #: 叙白 / 猫娘档位：1=叙白模式；2=混合（默认）；3=猫娘模式。描述详略跟着档位走。
     spirit_tier: int = 2
+    #: 句尾收藏符号：``prev`` 收猫娘上一句、``own`` 收主人这一句；
+    #: 句尾再跟数字表示"从下往上第几条"（``/3`` = 猫娘倒数第 3 句）。
+    favorite_prev_mark: str = "/"
+    favorite_self_mark: str = "*"
     #: 「女儿」小实验总开关（默认关闭）：关闭后不监听启动/退出词、不读写 daughter/ 下的文件、不调模型。
     daughter_enabled: bool = False
+    #: 礼物册总开关（默认关闭）：关闭后不扫对话、日包不抽礼物、浏览页不显示入口。
+    gift_enabled: bool = False
+    #: 总开关打开后，是否允许对话入库时本地识别「送礼」草稿（关掉只靠日包与手动）。
+    gift_chat_scan: bool = True
     # 日记字数上限（本地第一人称日记按此截断）
     diary_word_limit: int = 400
     #: 分段写日记的段数：1=整篇一次生成；2~4=先出骨架再逐段写（共享同一份素材前缀，
@@ -263,7 +278,7 @@ class ChronicleConfig:
     # ── 构造 ────────────────────────────────────────────────────────
 
     @classmethod
-    def from_mapping(cls, config: Mapping[str, Any] | None) -> "ChronicleConfig":
+    def from_mapping(cls, config: Mapping[str, Any] | None) -> ChronicleConfig:
         cfg = cls()
         warnings: list[str] = []
         if not isinstance(config, Mapping):
@@ -403,8 +418,21 @@ class ChronicleConfig:
         elif "spirit_mode" in section:
             legacy_mode = str(section.get("spirit_mode") or "").strip().lower()
             cfg.spirit_tier = LEGACY_SPIRIT_MODE_TIERS.get(legacy_mode, 2)
+        # 句尾收藏符号：只收单个非字母数字字符，两个符号相同就退回默认的一对
+        raw_prev = section.get("favorite_prev_mark", cfg.favorite_prev_mark)
+        raw_self = section.get("favorite_self_mark", cfg.favorite_self_mark)
+        marks = resolve_favorite_marks(raw_prev, raw_self)
+        if marks.prev != raw_prev:
+            note("favorite_prev_mark", raw_prev, marks.prev)
+        if marks.own != raw_self:
+            note("favorite_self_mark", raw_self, marks.own)
+        cfg.favorite_prev_mark = marks.prev
+        cfg.favorite_self_mark = marks.own
         cfg.daughter_enabled = bool_field("daughter_enabled", cfg.daughter_enabled)
+        cfg.gift_enabled = bool_field("gift_enabled", cfg.gift_enabled)
+        cfg.gift_chat_scan = bool_field("gift_chat_scan", cfg.gift_chat_scan)
         cfg.memory_store_character = blankable_field("memory_store_character", cfg.memory_store_character)
+        cfg.memory_store_root = blankable_field("memory_store_root", cfg.memory_store_root)
         cfg.memo_enabled = bool_field("memo_enabled", cfg.memo_enabled)
         cfg.memo_fetch_seconds = int_field(
             "memo_fetch_seconds", cfg.memo_fetch_seconds, minimum=60, maximum=86400
@@ -512,6 +540,9 @@ class ChronicleConfig:
         cfg.capsule_notify_enabled = bool_field(
             "capsule_notify_enabled", cfg.capsule_notify_enabled
         )
+        cfg.capsule_repeat_enabled = bool_field(
+            "capsule_repeat_enabled", cfg.capsule_repeat_enabled
+        )
         cfg.cat_diary_private_readable = bool_field(
             "cat_diary_private_readable", cfg.cat_diary_private_readable
         )
@@ -616,6 +647,7 @@ class ChronicleConfig:
             "capsule_dir": self.capsule_dir,
             "capsule_notify_enabled": self.capsule_notify_enabled,
             "capsule_notify_hour": self.capsule_notify_hour,
+            "capsule_repeat_enabled": self.capsule_repeat_enabled,
             "scene_gap_minutes": self.scene_gap_minutes,
             "chapter_title_format": self.chapter_title_format,
             "include_system": self.include_system,
@@ -642,13 +674,18 @@ class ChronicleConfig:
             "read_host_memory_store": self.read_host_memory_store,
             "memory_store_limit": self.memory_store_limit,
             "memory_store_character": self.memory_store_character,
+            "memory_store_root": self.memory_store_root,
             "finalize_enabled": self.finalize_enabled,
             "master_name": self.master_name,
             "catgirl_name": self.catgirl_name,
             "spirit_name": self.spirit_name,
             "spirit_auto_reply": self.spirit_auto_reply,
             "spirit_tier": self.spirit_tier,
+            "favorite_prev_mark": self.favorite_prev_mark,
+            "favorite_self_mark": self.favorite_self_mark,
             "daughter_enabled": self.daughter_enabled,
+            "gift_enabled": self.gift_enabled,
+            "gift_chat_scan": self.gift_chat_scan,
             "diary_word_limit": self.diary_word_limit,
             "diary_segments": self.diary_segments,
             "diary_segment_chars": self.diary_segment_chars,

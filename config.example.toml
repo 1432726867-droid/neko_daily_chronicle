@@ -45,6 +45,8 @@ catalog_topic_footer = "（不用马上接话，看到就好。）"
 # 到期提醒：默认每天 capsule_notify_hour 点之后检查一次，只把提醒递给猫娘（不显示在聊天里）
 capsule_notify_enabled = true
 capsule_notify_hour = 9
+# 生日 / 纪念日：胶囊上标「每年」后，到期提醒完自动续封下一年的一枚（关闭 = 只提醒一次）
+capsule_repeat_enabled = false
 
 # ── 章节编排 ────────────────────────────────────────────────────────
 scene_gap_minutes = 30          # 间隔超过该分钟数就另起场景；0 = 整天不切分
@@ -81,7 +83,7 @@ diary_source = "memor"
 # ── 每日备忘录 ───────────────────────────────────────────────────────
 # 抓宿主 recent.json 的 system 备忘录，只追加新增段到 data/chapters/备忘录-YYYY-MM-DD.md。
 # 章节标题默认从备忘录取随机一条（可在界面里手动覆盖）。
-memo_enabled = true             # 是否抓取备忘录（固定每 30 分钟一次）
+memo_enabled = true             # 是否抓取备忘录（宿主存储一有更新就抓，另有 30 分钟兜底）
 auto_title_from_memo = true     # 无手动标题时，是否从备忘录取随机一条当章节标题
 memo_append_mode = "tail"       # 抓取策略：tail = 末段锚点定位（只追新增段，默认）| line = 逐行去重 | append = 整段追加
 chapter_use_suggested_title = true  # 用模型整理备忘录时顺带给出的章节标题（手写标题仍优先）
@@ -132,6 +134,7 @@ poll_conversation_limit = 200   # 每次向对话总线要多少条轮次
 read_host_memory_store = true
 memory_store_limit = 200        # 每次最多读多少条（SQLite 取最新若干行）
 memory_store_character = ""     # 指定角色目录名；留空 = 自动选最近活跃的那个
+memory_store_root = ""          # 宿主记忆目录；留空 = <用户数据根>/memory（宿主换了位置/目录名时填）
 compile_on_startup = true       # 启动时结算没写日记的日期
 startup_backfill_days = 3       # 启动时最多回补多少天
 finalize_enabled = true         # 是否在后台自动结算（过 0 点写前一天日记，不发提示）
@@ -145,8 +148,16 @@ spirit_name = "叙白"
 spirit_auto_reply = false
 # 叙白 / 猫娘档位：1=叙白模式（最省，口令全由叙白直出）；2=混合（默认，口令直出+猫娘也能调工具）；3=猫娘模式（叙白隐身，全靠猫娘自己调工具）
 spirit_tier = 2
+# 句尾收藏符号（各填一个字符）：带 prev 收猫娘上一句，带 own 收自己这一句；
+# 符号后面跟数字表示从下往上第几条，例如 "/3" = 猫娘倒数第 3 句
+favorite_prev_mark = "/"
+favorite_self_mark = "*"
 # 「女儿」小实验总开关（默认关）：关闭后不监听启动/退出词、不读写 daughter/ 下的文件、不调模型
 daughter_enabled = false
+# 礼物册总开关（默认关）：关闭后不扫对话、日包不抽礼物、浏览页不显示「礼物」入口
+gift_enabled = false
+# 礼物册打开后，是否允许对话入库时本地识别「送礼」草稿（关掉只靠日包与手动记录）
+gift_chat_scan = true
 
 # ── 隐私 ────────────────────────────────────────────────────────────
 # 出现在对话里就会被替换成 ＊＊＊ 的字符串，例如 ["13800138000"]

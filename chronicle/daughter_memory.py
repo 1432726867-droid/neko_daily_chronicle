@@ -23,8 +23,9 @@ import math
 import os
 import re
 import time
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any
 
 DIR_NAME = "daughter"
 FACTS_FILE = "facts.json"
@@ -222,7 +223,7 @@ def _overlap(query: set[str], text: Any) -> float:
 
 
 def _make_id(prefix: str, text: str, now: float) -> str:
-    digest = hashlib.sha1(f"{text}|{now}".encode("utf-8")).hexdigest()[:10]
+    digest = hashlib.sha1(f"{text}|{now}".encode()).hexdigest()[:10]
     return f"{prefix}-{digest}"
 
 

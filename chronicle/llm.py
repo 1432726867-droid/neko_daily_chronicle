@@ -19,9 +19,12 @@ from __future__ import annotations
 
 import json
 import os
+import threading
+import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
 
 def _urllib():
@@ -109,6 +112,7 @@ REASON_TEXT = {
     "timeout": "请求模型超时",
     "empty": "模型返回了空内容",
     "ssl_error": "连接模型时 TLS 失败",
+    "cooldown": "刚被限流，冷却期内暂不请求模型",
 }
 
 
@@ -362,7 +366,6 @@ def chat_completion(
     不封顶时模型偶尔会写一大段，本地再怎么截断也已经付过输出费了。
     """
 
-    import socket
 
     url = _completion_url(endpoint.base_url)
     messages: list[dict[str, str]] = []
@@ -396,8 +399,12 @@ def chat_completion(
             detail = ""
         if logger is not None:
             logger.warning("chat completion HTTP {}: {}", exc.code, detail)
+        wait = _retry_after_seconds(getattr(exc, "headers", None))
+        if wait and isinstance(meta, dict):
+            # 服务端给了明确的等待时间，交给重试层决定是等还是收手
+            meta["retry_after"] = wait
         return None, f"http_error:{exc.code}"
-    except socket.timeout:
+    except TimeoutError:
         return None, "timeout"
     except urlerror.URLError as exc:
         reason = str(getattr(exc, "reason", exc))
@@ -493,6 +500,131 @@ NON_RETRYABLE_REASONS = frozenset(
     }
 )
 
+#: 429 且没有 ``Retry-After`` 时的兜底冷却（秒）。免费/共享端点按**分钟**限流，
+#: 原来固定 2 秒的重试必然还落在同一个窗口里，等于白等还多撞一次。
+RATE_LIMIT_COOLDOWN_SECONDS = 60.0
+#: 单闸的初始最小间隔与上限（秒）：撞一次限流就把闸门收紧一档，不靠重试硬撞。
+RATE_LIMIT_MIN_INTERVAL = 2.0
+RATE_LIMIT_MAX_INTERVAL = 15.0
+#: ``Retry-After`` 的取值上限（秒），防止服务端给一个夸张数字把任务锁死。
+MAX_RETRY_AFTER_SECONDS = 300.0
+#: 连续撞 429 时冷场按 60 → 120 → 240 → 300 秒递增，封顶 5 分钟。
+COOLDOWN_MAX_SECONDS = 300.0
+#: 中文 1 字约 0.7 token；给输出封顶时按 0.75 反算，宁宽不窄。
+TOKENS_PER_CHAR = 0.75
+
+
+def is_rate_limit(reason: str) -> bool:
+    """是不是被限流（429）。冷却期内不该再发请求。"""
+
+    return str(reason or "").startswith("http_error:429")
+
+
+def estimate_output_tokens(
+    text: str, *, ratio: float = 1.0, floor: int = 256, ceil: int = 4096
+) -> int:
+    """按输入长度给输出封顶，用来拦住模型的「扩写」。
+
+    只做防跑飞的粗估，不追求精确：正常情况撞不到上限，异常时（整理任务开始
+    越写越长）能立刻截住，省下的是按输出价计费、且最占生成时间的那部分。
+    ``ratio`` 表示「输出相对输入的长度比例」，改写类任务传 0.6 之类更紧的值。
+    """
+
+    chars = len(str(text or ""))
+    value = int(chars * TOKENS_PER_CHAR * float(ratio)) + 32
+    return max(int(floor), min(int(ceil), value))
+
+
+def _retry_after_seconds(headers: Any) -> float:
+    """从 429 响应头里取服务端建议的等待秒数；取不到（含 HTTP-date 形式）返回 0。"""
+
+    try:
+        raw = headers.get("Retry-After") if headers is not None else None
+    except Exception:  # noqa: BLE001 - 头部格式千奇百怪，取不到就当没有
+        return 0.0
+    if not raw:
+        return 0.0
+    try:
+        value = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return 0.0
+    return max(0.0, min(value, MAX_RETRY_AFTER_SECONDS))
+
+
+class RateLimiter:
+    """所有模型调用共用的单闸：错峰发请求 + 429 冷场。
+
+    为什么需要：端点按分钟限流，而日包是「备忘录 → 标题 → 记忆卡 → 日记骨架 →
+    三段日记」连发七八刀，每刀还要占几秒到十几秒，不发疯也会打空。本类只做三件事：
+
+    - ``acquire()``：同步预留一个发送时刻，两次请求之间至少隔 ``min_interval`` 秒；
+    - ``note_rate_limited()``：撞到 429 就整段冷场，冷场期内 ``acquire()`` 直接
+      返回 False —— **不发请求、不空转、不重试硬撞**；
+    - 冷场时长与收紧后的间隔只存内存，重载后从宽开始，不写盘。
+
+    刻意不用 ``asyncio.Lock``：插件里既有主事件循环的调用，也有后台线程
+    ``asyncio.run`` 起的临时循环，跨 loop 共享 asyncio 对象会报「attached to a
+    different loop」。这里用普通 ``threading.Lock`` 只保护几行算术，等待交给
+    ``asyncio.sleep``。
+    """
+
+    def __init__(
+        self,
+        *,
+        min_interval: float = RATE_LIMIT_MIN_INTERVAL,
+        max_interval: float = RATE_LIMIT_MAX_INTERVAL,
+        cooldown: float = RATE_LIMIT_COOLDOWN_SECONDS,
+    ) -> None:
+        self.min_interval = float(min_interval)
+        self.max_interval = float(max_interval)
+        self.cooldown_seconds = float(cooldown)
+        self._guard = threading.Lock()
+        self._next_at = 0.0
+        self._cool_until = 0.0
+        #: 连续被限流的次数：连着撞说明窗口比预想的更挤，冷场要一档档往上加。
+        self._strikes = 0
+
+    def in_cooldown(self) -> bool:
+        return time.monotonic() < self._cool_until
+
+    def remaining(self) -> float:
+        """冷场还剩多少秒（日志用）。"""
+
+        return max(0.0, self._cool_until - time.monotonic())
+
+    def note_ok(self) -> None:
+        """这次通了：解除冷场（学到的间隔保留，避免一天里反复撞墙）。"""
+
+        self._cool_until = 0.0
+        self._strikes = 0
+
+    def note_rate_limited(self, retry_after: float = 0.0) -> None:
+        """记一次 429：整段冷场（连续撞就翻倍冷场），并把最小间隔收紧一档。"""
+
+        with self._guard:
+            self._strikes = min(int(self._strikes) + 1, 8)
+            base = self.cooldown_seconds * (2 ** (self._strikes - 1))
+            wait = max(float(retry_after or 0.0), base, self.cooldown_seconds)
+            wait = min(wait, COOLDOWN_MAX_SECONDS)
+            self._cool_until = max(self._cool_until, time.monotonic() + wait)
+            self.min_interval = min(self.max_interval, max(self.min_interval, 1.0) * 2)
+
+    async def acquire(self) -> bool:
+        """拿一个发送名额；冷场期内返回 False（不等待、不发请求）。"""
+
+        import asyncio
+
+        with self._guard:
+            now = time.monotonic()
+            if now < self._cool_until:
+                return False
+            slot = max(now, self._next_at)
+            self._next_at = slot + self.min_interval
+        wait = slot - time.monotonic()
+        if wait > 0:
+            await asyncio.sleep(wait)
+        return True
+
 
 async def achat_completion_with_retry(
     endpoint: LlmEndpoint,
@@ -505,10 +637,15 @@ async def achat_completion_with_retry(
     retry_delay: float = 1.0,
     system: str | None = None,
     meta: dict | None = None,
+    max_tokens: int | None = None,
+    pacer: RateLimiter | None = None,
 ) -> tuple[str | None, str, int]:
     """带重试的模型请求，返回 ``(文本, 原因, 实际尝试次数)``。
 
-    只对超时、5xx、429、空响应等瞬时失败重试；鉴权/参数类错误立即返回。
+    只对超时、5xx、空响应等瞬时失败重试；鉴权/参数类错误立即返回。
+
+    **429 不在这里重试**：限流按窗口算，短重试必然还在窗口内，白等还多撞一次。
+    这里只把冷场记到 ``pacer`` 上就收手，由上层（日包）等下一拍续跑。
     调用方应保证 ``attempts * timeout`` 小于入口自身的超时预算。
     """
 
@@ -517,6 +654,8 @@ async def achat_completion_with_retry(
     total = max(1, int(attempts or 1))
     reason = ""
     for attempt in range(1, total + 1):
+        if pacer is not None and not await pacer.acquire():
+            return None, "cooldown", max(0, attempt - 1)
         text, reason = await achat_completion(
             endpoint,
             prompt,
@@ -525,9 +664,22 @@ async def achat_completion_with_retry(
             logger=logger,
             system=system,
             meta=meta,
+            max_tokens=max_tokens,
         )
         if text:
+            if pacer is not None:
+                pacer.note_ok()
             return text, "", attempt
+        retry_after = 0.0
+        if isinstance(meta, dict):
+            try:
+                retry_after = float(meta.pop("retry_after", 0) or 0.0)
+            except (TypeError, ValueError):
+                retry_after = 0.0
+        if is_rate_limit(reason):
+            if pacer is not None:
+                pacer.note_rate_limited(retry_after)
+            return None, reason, attempt
         if reason in NON_RETRYABLE_REASONS:
             return None, reason, attempt
         if attempt < total:
@@ -550,7 +702,6 @@ def list_available_models(endpoint: LlmEndpoint) -> tuple[list[str] | None, str]
     返回 ``(模型列表, 原因)``；失败时列表为 ``None``，原因是可展示的错误码。
     """
 
-    import socket
 
     base = (endpoint.base_url or "").rstrip("/")
     if base.endswith("/chat/completions"):
@@ -571,7 +722,7 @@ def list_available_models(endpoint: LlmEndpoint) -> tuple[list[str] | None, str]
             payload = json.loads(response.read().decode("utf-8", errors="replace"))
     except urlerror.HTTPError as exc:
         return None, f"http_error:{exc.code}"
-    except (socket.timeout, TimeoutError):
+    except TimeoutError:
         return None, "timeout"
     except urlerror.URLError:
         return None, "http_error"
@@ -596,11 +747,14 @@ __all__ = [
     "LlmEndpoint",
     "NON_RETRYABLE_REASONS",
     "REASON_TEXT",
+    "RateLimiter",
     "SLOT_STEMS",
     "achat_completion",
     "achat_completion_with_retry",
     "candidate_config_paths",
     "chat_completion",
+    "estimate_output_tokens",
+    "is_rate_limit",
     "list_available_models",
     "locate_core_config",
     "reason_text",

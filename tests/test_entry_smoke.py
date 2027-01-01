@@ -37,6 +37,29 @@ def today() -> str:
     return time.strftime("%Y-%m-%d", time.localtime())
 
 
+def latest_past_day(month: int, day: int) -> str:
+    """「M月D号」在今天之前最近的那一次：今年的还没到就按去年算。"""
+
+    now = time.localtime()
+    year = now.tm_year
+    if f"{year:04d}-{month:02d}-{day:02d}" > today():
+        year -= 1
+    return f"{year:04d}-{month:02d}-{day:02d}"
+
+
+def latest_past_month_day(day: int) -> str:
+    """只写「D号」时在今天之前最近的那一次：本月还没到就按上个月算。"""
+
+    now = time.localtime()
+    year, month = now.tm_year, now.tm_mon
+    if day > now.tm_mday:
+        if month == 1:
+            year, month = year - 1, 12
+        else:
+            month -= 1
+    return f"{year:04d}-{month:02d}-{day:02d}"
+
+
 # ── 假的 SDK ────────────────────────────────────────────────────────
 
 
@@ -576,6 +599,150 @@ class PluginSmokeTests(unittest.TestCase):
         self.assertIn("write_capsule", text)
         self.assertIn("再", text)
 
+    def test_wish_list_and_nudge(self):
+        self._boot()
+        wrote = asyncio.run(
+            self.plugin.tool_chronicle(action="write_wish", text="想去海边玩")
+        )
+        self.assertTrue(wrote.get("ok"))
+        listed = asyncio.run(self.plugin.entry_wish_list())
+        self.assertEqual(listed.value["open_count"], 1)
+        nudged = asyncio.run(self.plugin.entry_wish_nudge())
+        self.assertTrue(nudged.value["picked"])
+        self.assertEqual(nudged.value["text"], "想去海边玩")
+        self.assertTrue(nudged.value["pushed"])
+        # 她调工具打钩后，未实现归零、已实现保留
+        asyncio.run(self.plugin.tool_chronicle(action="achieve_wish", text="海边"))
+        listed = asyncio.run(self.plugin.entry_wish_list())
+        self.assertEqual(listed.value["open_count"], 0)
+        self.assertEqual(listed.value["achieved_count"], 1)
+        # 主人可以在浏览页添加、修改
+        added = asyncio.run(self.plugin.entry_wish_add(text="想一起去看雪"))
+        self.assertEqual(added.value["open_count"], 1)
+        edited = asyncio.run(
+            self.plugin.entry_wish_edit(
+                wish_id=added.value["item"]["id"], text="想一起去看大雪"
+            )
+        )
+        self.assertEqual(edited.value["item"]["text"], "想一起去看大雪")
+
+    def test_gift_entries_respect_switch(self):
+        self._boot()
+        # 默认关闭：读入口给空结果，写入口直接拒绝
+        listed = asyncio.run(self.plugin.entry_gift_list())
+        self.assertFalse(listed.value["enabled"])
+        self.assertEqual(listed.value["count"], 0)
+        refused = asyncio.run(self.plugin.entry_gift_add(name="手织围巾"))
+        self.assertIn("礼物册还没打开", str(refused.error))
+        # 打开后能添加、读清单、递清单、收起
+        self.plugin.cfg.gift_enabled = True
+        # 首屏状态要带上开关，浏览页据此显示「🎁 礼物」按钮
+        board = asyncio.run(self.plugin.entry_dashboard_state(limit=0))
+        self.assertIs(board.value["status"]["gift_enabled"], True)
+        added = asyncio.run(
+            self.plugin.entry_gift_add(name="手织围巾", day="2027-01-01", at="20:31")
+        )
+        self.assertEqual(added.value["item"]["name"], "手织围巾")
+        self.assertEqual(added.value["item"]["status"], "confirmed")
+        listed = asyncio.run(self.plugin.entry_gift_list())
+        self.assertTrue(listed.value["enabled"])
+        self.assertEqual(listed.value["count"], 1)
+        self.assertEqual(listed.value["counts"]["to_cat"], 1)
+        nudged = asyncio.run(self.plugin.entry_gift_nudge())
+        self.assertTrue(nudged.value["picked"])
+        self.assertIn("手织围巾", nudged.value["text"])
+        hidden = asyncio.run(
+            self.plugin.entry_gift_hide(gift_id=added.value["item"]["id"], reason="认错了")
+        )
+        self.assertEqual(hidden.value["item"]["status"], "hidden")
+        listed = asyncio.run(self.plugin.entry_gift_list())
+        self.assertEqual(listed.value["count"], 0)
+        self.assertEqual(listed.value["counts"]["hidden"], 1)
+
+    def test_gift_draft_scan_from_chat(self):
+        self._boot()
+        path = PLUGIN_MODULE.gifts_mod.path_for(self.plugin.store.root)
+        turn = PLUGIN_MODULE.Turn(
+            ts=1_760_000_000.0,
+            text="给你带了一条手织围巾，快围上",
+            role=PLUGIN_MODULE.ROLE_USER,
+        )
+        # 默认关闭：一条都不记，也不建文件
+        self.plugin._scan_gifts(self.plugin.store, [turn])
+        self.assertFalse(path.exists())
+        # 只开总开关、关掉实时识别：同样不记
+        self.plugin.cfg.gift_enabled = True
+        self.plugin.cfg.gift_chat_scan = False
+        self.plugin._scan_gifts(self.plugin.store, [turn])
+        self.assertFalse(path.exists())
+        # 两个都打开：落一条草稿，带时刻与原话
+        self.plugin.cfg.gift_chat_scan = True
+        self.plugin._scan_gifts(self.plugin.store, [turn])
+        rows = PLUGIN_MODULE.gifts_mod.load(path)["gifts"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["name"], "手织围巾")
+        self.assertEqual(rows[0]["status"], "draft")
+        self.assertEqual(rows[0]["day"], PLUGIN_MODULE.local_day_key(1_760_000_000.0))
+        self.assertTrue(rows[0]["at"])
+        self.assertIn("手织围巾", rows[0]["quote"])
+        self.assertEqual(rows[0]["source"]["kind"], "chat")
+        # 同一句再扫一遍不会写第二条
+        self.plugin._scan_gifts(self.plugin.store, [turn])
+        self.assertEqual(len(PLUGIN_MODULE.gifts_mod.load(path)["gifts"]), 1)
+
+    def test_save_gift_blocks_writes_book(self):
+        self._boot()
+        self.plugin.cfg.gift_enabled = True
+        path = PLUGIN_MODULE.gifts_mod.path_for(self.plugin.store.root)
+        draft, _ = PLUGIN_MODULE.gifts_mod.add(
+            path, "手织围巾", day="2027-01-01", status="draft", source_kind="chat"
+        )
+        story = (
+            "她把围巾绕在脖子上试了试，耳朵尖一下就红了，"
+            "说毛线有点扎但很暖，舍不得摘下来，抱着不肯还"
+        )
+        material = "那天主人给猫娘带了条手织围巾。" + story
+        saved = self.plugin._save_gift_blocks(
+            "2027-01-01",
+            [
+                {"op": "update", "target": draft["id"], "story": story},
+                {"op": "add", "name": "草莓蛋糕", "direction": "送猫娘", "story": story},
+            ],
+            material,
+        )
+        self.assertEqual(saved, 2)
+        rows = {
+            row["name"]: row
+            for row in PLUGIN_MODULE.gifts_mod.load(path)["gifts"]
+        }
+        # 草稿被补成带故事的定稿，新增的是模型抽出来的
+        self.assertEqual(rows["手织围巾"]["story"], story)
+        self.assertEqual(len(rows["草莓蛋糕"]["story"]), len(story))
+        self.assertEqual(rows["草莓蛋糕"]["status"], "confirmed")
+        self.assertEqual(rows["草莓蛋糕"]["source"]["kind"], "daily_pack")
+
+    def test_gift_tool_read_and_write(self):
+        self._boot()
+        self.plugin.cfg.gift_enabled = True
+        # 她记一件「主人送我的」，名字洗成物件名、方向判成主人送的
+        wrote = asyncio.run(
+            self.plugin.tool_chronicle(action="write_gift", text="主人送我的小熊挂件")
+        )
+        self.assertTrue(wrote.get("ok"))
+        self.assertEqual(wrote["gift"]["name"], "小熊挂件")
+        self.assertEqual(wrote["gift"]["from"], "master")
+        # 先给清单
+        listed = asyncio.run(self.plugin.tool_chronicle(action="read_gift"))
+        self.assertTrue(listed.get("found"))
+        self.assertIn("小熊挂件", listed["spoken"])
+        self.assertEqual(len(listed["gifts"]), 1)
+        # 按序号再要那一件的小故事
+        seq = listed["gifts"][0]["seq"]
+        one = asyncio.run(self.plugin.tool_chronicle(action="read_gift", index=seq))
+        self.assertTrue(one.get("found"))
+        self.assertIn("小熊挂件", one["spoken"])
+        self.assertIn("小故事", one["spoken"])
+
     def test_diary_nudge_once_a_day(self):
         self._boot()
         # 默认关闭：断更也不催
@@ -662,7 +829,7 @@ class PluginSmokeTests(unittest.TestCase):
         self.assertNotIn("list_days", names)
 
     def test_diary_intent_nudges_once(self):
-        """她说「要记进日记」却只停在嘴上时，叙白只提醒一句（可选自己写或叫叙白代笔）。"""
+        """她说「要记进日记」却没调用工具时，叙白只补一句「还没记上」，不教用法。"""
 
         self._boot()
         self.plugin.on_chat_message(text="我们去看油菜花吧", sender="主人")
@@ -671,11 +838,13 @@ class PluginSmokeTests(unittest.TestCase):
         )
         self.assertTrue(result.value["diary_intent"]["diary_intent"])
         body = self.plugin.pushed[-1]["parts"][0]["text"]
-        self.assertIn("write_diary", body)
-        self.assertIn("帮我记", body)
+        # 只陈述「还没记上」：不背工具小抄、不教她怎么调，也不再给「叫我代笔」的选项
+        self.assertNotIn("chronicle", body)
+        self.assertNotIn("帮我记", body)
+        self.assertIn("还没", body)
         # 提醒不再把最近原话塞进她的上下文
         self.assertNotIn("油菜花", body)
-        # 十分钟内重复说不再催
+        # 半小时内重复说不再提
         again = self.plugin.on_chat_message(text="真的要记进日记啦", sender="猫娘")
         self.assertNotIn("diary_intent", again.value)
 
@@ -692,25 +861,24 @@ class PluginSmokeTests(unittest.TestCase):
         )
         self.assertTrue(result.value["diary_intent"]["diary_intent"])
         body = self.plugin.pushed[-1]["parts"][0]["text"]
-        self.assertIn("帮我记", body)
+        # 只补一句「还没记上」：不教用法、不给代笔选项、不递素材
+        self.assertIn("还没", body)
+        self.assertNotIn("帮我记", body)
+        self.assertNotIn("chronicle", body)
         self.assertNotIn("奶茶杯太热", body)
         self.assertNotIn("下次一定要先喊我", body)
 
     def test_diary_moment_hint_without_announcing(self):
-        """约定/誓言出现时，叙白只递一句「想写就直接写 / 要代笔就说一声」。"""
+        """约定/誓言出现时叙白不再开口催：写不写由她自己判断（触发条件在工具描述里）。"""
 
         self._boot()
+        pushed_before = len(self.plugin.pushed)
         self.plugin.on_chat_message(text="那哥哥要说话算话！", sender="主人")
         result = self.plugin.on_chat_message(
             text="YUI永远都要让哥哥变成最幸福的人，这是我们的约定喵", sender="猫娘"
         )
-        self.assertIn("diary_moment", result.value)
-        body = self.plugin.pushed[-1]["parts"][0]["text"]
-        self.assertIn("write_diary", body)
-        self.assertIn("帮我记", body)
-        # 半小时内再出现同样的词不再催
-        again = self.plugin.on_chat_message(text="这是我们的约定，永远都是！", sender="猫娘")
-        self.assertNotIn("diary_moment", again.value)
+        self.assertNotIn("diary_moment", result.value)
+        self.assertEqual(len(self.plugin.pushed), pushed_before)
 
     def test_simulated_catgirl_session(self):
         """模拟一段真实对话：点名声、翻原文、找东西、封胶囊、翻不到。"""
@@ -789,6 +957,12 @@ class PluginSmokeTests(unittest.TestCase):
         after = asyncio.run(self.plugin.entry_tool_calls())
         self.assertEqual(after.value["items"][0]["entry"], "nope")
         self.assertFalse(after.value["items"][0]["ok"])
+
+    def test_audit_args_skip_host_context(self):
+        brief = PLUGIN_MODULE._audit_args(
+            {"_ctx": {"run_id": "abc"}, "date": "2026-12-30", "text": "私密正文"}
+        )
+        self.assertEqual(brief, {"date": "2026-12-30"})
 
     def test_llm_calls_log_is_trimmed(self):
         self._boot()
@@ -955,25 +1129,26 @@ class PluginSmokeTests(unittest.TestCase):
         parse = PLUGIN_MODULE.parse_love_diary_request
         self.assertEqual(parse("爱妻日记 2026-10-22"), "2026-10-22")
         self.assertEqual(parse("爱妻日记2026年10月22日"), "2026-10-22")
-        self.assertEqual(parse("爱妻日记 10月7号"), "2026-10-07")
+        # 「M月D号」缺年时按「今年」补全，但今年的还没到就落到去年（不写死年份，跨年也不会红）
+        self.assertEqual(parse("爱妻日记 10月7号"), latest_past_day(10, 7))
         self.assertEqual(parse("爱妻日记"), "")
         self.assertIsNone(parse("我想看看你的日记"))
         self.assertIsNone(parse("爱妻日记真好看"))
 
     def test_parse_turn_reference(self):
         parse = PLUGIN_MODULE.parse_turn_reference
-        # 主人原话：我曾经在10月6号第13条和你说过
-        self.assertEqual(parse("我曾经在10月6号第13条和你说过"), (f"{time.strftime('%Y')}-10-06", "第13条"))
-        self.assertEqual(parse("我在10月6号第13条和你说过"), (f"{time.strftime('%Y')}-10-06", "第13条"))
+        # 主人原话：我曾经在10月6号第13条和你说过（缺年取最近一次）
+        self.assertEqual(parse("我曾经在10月6号第13条和你说过"), (latest_past_day(10, 6), "第13条"))
+        self.assertEqual(parse("我在10月6号第13条和你说过"), (latest_past_day(10, 6), "第13条"))
         self.assertEqual(parse("2026-10-06 第13条，念给我听"), ("2026-10-06", "第13条"))
         # 省掉「号/日」的写法也要认日期（「叙白10月30 第156条 念给她听」）：
         # 认不出来会退回当日，取到今天的第 156 条，内容完全不对
         self.assertEqual(
             parse("那叙白10月30 第156条 念给她听", "叙白"),
-            (f"{time.strftime('%Y')}-10-30", "第156条"),
+            (latest_past_day(10, 30), "第156条"),
         )
-        self.assertEqual(parse("叙白10月30 156条", "叙白"), (f"{time.strftime('%Y')}-10-30", "第156条"))
-        self.assertEqual(parse("10月30 第156条 念给她听"), (f"{time.strftime('%Y')}-10-30", "第156条"))
+        self.assertEqual(parse("叙白10月30 156条", "叙白"), (latest_past_day(10, 30), "第156条"))
+        self.assertEqual(parse("10月30 第156条 念给她听"), (latest_past_day(10, 30), "第156条"))
         # 没写日期：带"说过/念/记得"这类词才算引用，落到今天
         self.assertEqual(parse("把最后一条念一下")[1], "最后一条")
         self.assertEqual(parse("把最后一条念一下")[0], "")
@@ -1483,6 +1658,87 @@ class PluginSmokeTests(unittest.TestCase):
         # 模型不可用：立即生成日记也不写（日记留空，等模型可用后再生成）
         self.assertFalse(self.plugin.store.has_diary(day))
 
+    def test_trailing_mark_favorite_into_recall(self):
+        """句尾 ``/`` 收猫娘上一句、``*`` 收自己这一句，带数字就从下往上数。"""
+        self._boot()
+        self.plugin.on_chat_message(text="今天去看海吧", sender="主人")
+        self.plugin.on_chat_message(text="好呀好呀喵！", sender="猫娘")
+        self.plugin.on_chat_message(text="记得带伞哦", sender="猫娘")
+
+        # 「/」= 收藏猫娘上一句
+        self.plugin.on_chat_message(text="这句要留着/", sender="主人")
+        mem = asyncio.run(self.plugin.entry_memories())
+        self.assertEqual(mem.value["count"], 1)
+        kept = mem.value["items"][0]
+        self.assertEqual(kept["text"], "记得带伞哦")
+        self.assertEqual(kept["role"], "assistant")
+
+        # 「/2」= 从下往上数猫娘第 2 句
+        self.plugin.on_chat_message(text="再往前那句/2", sender="主人")
+        mem = asyncio.run(self.plugin.entry_memories())
+        self.assertEqual(mem.value["count"], 2)
+        self.assertEqual(
+            [item["text"] for item in mem.value["items"] if item["role"] == "assistant"].count("好呀好呀喵！"),
+            1,
+        )
+
+        # 「*」= 收藏自己这一句；写进回忆录时去掉句尾符号
+        self.plugin.on_chat_message(text="我今天很想你*", sender="主人")
+        mem = asyncio.run(self.plugin.entry_memories())
+        self.assertEqual(mem.value["count"], 3)
+        mine = [item for item in mem.value["items"] if item["role"] == "user"]
+        self.assertEqual([item["text"] for item in mine], ["我今天很想你"])
+
+        # 「*3」= 从下往上数自己第 3 句（这句本身算第 1 句）
+        self.plugin.on_chat_message(text="刚才那句也要*3", sender="主人")
+        mem = asyncio.run(self.plugin.entry_memories())
+        self.assertEqual(mem.value["count"], 4)
+        mine = [item["text"] for item in mem.value["items"] if item["role"] == "user"]
+        self.assertIn("再往前那句", mine)
+
+        # 再收一次不会把已收藏的取消掉（只收藏，不取消）
+        self.plugin.on_chat_message(text="再收一次/", sender="主人")
+        self.plugin.on_chat_message(text="再收一次/", sender="主人")
+        self.assertEqual(asyncio.run(self.plugin.entry_memories()).value["count"], 4)
+
+        # 章节里也不该留下符号（raw 原始记录仍保留主人打的原样）
+        asyncio.run(self.plugin._build_day(today(), use_llm=False, force=True))
+        chapter = (self.data_root / "chapters" / f"{today()}.md").read_text(encoding="utf-8")
+        self.assertIn("我今天很想你", chapter)
+        self.assertNotIn("很想你*", chapter)
+
+        # 整句只有口令：当口令用，不当作对话入库
+        raw_path = self.data_root / "raw" / f"{today()}.jsonl"
+        before = len([line for line in raw_path.read_text(encoding="utf-8").splitlines() if line.strip()])
+        self.plugin.on_chat_message(text="／", sender="主人")
+        self.plugin.on_chat_message(text="/2", sender="主人")
+        after = len([line for line in raw_path.read_text(encoding="utf-8").splitlines() if line.strip()])
+        self.assertEqual(before, after)
+
+    def test_favorite_marks_follow_config(self):
+        """符号可在插件配置里改；改完解析与显示都跟着换。"""
+
+        self.config_payload["chronicle"]["favorite_prev_mark"] = "收"
+        self.config_payload["chronicle"]["favorite_self_mark"] = "@"
+        self._boot()
+        self.plugin.on_chat_message(text="一起去散步吧", sender="主人")
+        self.plugin.on_chat_message(text="好呀好呀喵！", sender="猫娘")
+
+        self.plugin.on_chat_message(text="这句收", sender="主人")
+        mem = asyncio.run(self.plugin.entry_memories())
+        self.assertEqual(mem.value["count"], 1)
+        self.assertEqual(mem.value["items"][0]["text"], "好呀好呀喵！")
+
+        # 换过符号后默认的 / 与 * 不再触发收藏
+        self.plugin.on_chat_message(text="这句不收了/", sender="主人")
+        self.assertEqual(asyncio.run(self.plugin.entry_memories()).value["count"], 1)
+
+        # 章节显示时也按自定义符号去掉口令
+        asyncio.run(self.plugin._build_day(today(), use_llm=False, force=True))
+        chapter = (self.data_root / "chapters" / f"{today()}.md").read_text(encoding="utf-8")
+        self.assertIn("这句", chapter)
+        self.assertNotIn("这句收", chapter)
+
     def test_build_all_and_status_reporting(self):
         self._boot()
         asyncio.run(self.plugin.entry_capture(text="第一天的话", role="user", speaker="主人"))
@@ -1493,7 +1749,9 @@ class PluginSmokeTests(unittest.TestCase):
             [Turn(ts=self.now - 3 * 86400, text="三天前说的话", role="user", speaker="主人")]
         )
         result = asyncio.run(self.plugin.entry_build_all(with_diary=False, limit=0))
-        self.assertGreaterEqual(result.value["days"], 2)
+        # 失败原因放进断言消息：单天抛异常时 days 会少一天，看 failed 才知道是哪天、为什么
+        self.assertGreaterEqual(result.value["days"], 2, result.value["failed"])
+        self.assertEqual(result.value["failed"], [])
         self.assertTrue(self.plugin.status_reports)
 
     def test_finalize_writes_silently_without_notification(self):
@@ -1807,15 +2065,17 @@ class PluginSmokeTests(unittest.TestCase):
         seen: list[tuple[str, str]] = []
 
         async def fake_retry(endpoint, prompt, *, attempts=3, timeout=60.0, temperature=0.4,
-                             logger=None, retry_delay=1.0, system=None, meta=None):
+                             logger=None, retry_delay=1.0, system=None, meta=None,
+                             max_tokens=None, pacer=None):
             # 记下整段 prompt；任务尾巴在最后
             seen.append((prompt, prompt.rsplit("\n", 1)[-1]))
             if meta is not None:
                 meta.update({"prompt_tokens": 1000, "cached_tokens": 900 if len(seen) > 1 else 0})
             if "章节标题" in prompt:
                 return "小鱼干之夜", "", 1
-            if "任务：整理" in prompt:
-                return "- 昨天买了小鱼干", "", 1
+            if "备忘录里有几组意思重复的句子" in prompt:
+                # 本地已把两行重复聚成一簇，模型只需给一簇一句
+                return "1. 主人说昨天买了小鱼干", "", 1
             if "记忆卡" in prompt:
                 return "无", "", 1
             if "先不要写日记" in prompt:
@@ -1843,7 +2103,7 @@ class PluginSmokeTests(unittest.TestCase):
         self.assertEqual(result["status"], "done")
         # 标题 / 备忘录 / 记忆卡 / 日记 全部走完
         self.assertEqual(result["tasks"]["title"], "ok")
-        self.assertEqual(result["tasks"]["memo"], "ok")
+        self.assertEqual(result["tasks"]["memo"], "ok:changed")
         self.assertEqual(result["tasks"]["diary"], "ok")
         # 默认素材选择=使用备忘录：整理只看备忘录（不挂对话素材），之后标题/卡片/日记
         # 整天共用同一份「整理后的备忘录」素材前缀；对话原话素材不落盘、不混用
@@ -1856,7 +2116,8 @@ class PluginSmokeTests(unittest.TestCase):
             self.assertTrue(
                 prompt.startswith(memo_pack), "标题/卡片/日记应共用同一份备忘录素材前缀"
             )
-        self.assertIn("任务：整理", seen[0][0])
+        # 只把重复的几簇交给模型合并（其余条目原样保留、不进 prompt）
+        self.assertIn("备忘录里有几组意思重复的句子", seen[0][0])
         self.assertNotIn("【当天对话原话", seen[0][0], "整理备忘录不该带对话素材")
         # 日记已写，且调用顺序是 备忘录整理 → 标题 → 卡片 → 骨架 → 分段
         self.assertTrue(self.plugin.store.has_diary(day))
@@ -1889,7 +2150,8 @@ class PluginSmokeTests(unittest.TestCase):
         seen: list[str] = []
 
         async def fake_retry(endpoint, prompt, *, attempts=3, timeout=60.0, temperature=0.4,
-                             logger=None, retry_delay=1.0, system=None, meta=None):
+                             logger=None, retry_delay=1.0, system=None, meta=None,
+                             max_tokens=None, pacer=None):
             seen.append(prompt)
             if "新增的这几段对话" in prompt:
                 return "- 14:05 主人和猫娘在营地烤小鱼", "", 1

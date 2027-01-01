@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """缓存友好的一天任务集：同一个 system + 同一份素材包 + 各自的小尾巴。
 
 用法约定：调用方把 ``SYSTEM`` 放进 ``system``，把 ``material`` 放进 user 前缀，
@@ -11,10 +10,11 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from . import diary as diary_mod
+from . import gifts as gifts_mod
 
 #: 所有任务共用（跨天稳定、逐字节稳定）。改文案要升版本号。
 SYSTEM = "\n".join(
@@ -53,29 +53,6 @@ def preface_task(text: str, *, limit: int = PREFACE_TARGET_CHARS) -> str:
             f"\n原文：\n{str(text or '').strip()}",
         ]
     )
-
-
-def memo_task(day: str, memo_text: str = "") -> str:
-    """整理当天备忘录：把「当天记录」去重、改写成第三人称记事句（不照抄对话原话）。"""
-
-    lines = [
-        f"任务：整理 {day} 的备忘录（只合并重复、把语句理顺，不要大改）。",
-        "要求：",
-        "- 只合并内容重复或语义相同的条目，只保留信息最完整的一条；去掉重复的句子、口头禅和语气词；",
-        "- 保留原来的说法、称呼和专名，只在原句上理顺、补全成通顺的句子，不要大改；",
-        "- 不要改写事实、不要换人称重写、不要删减有效信息、不要补充没写过的内容；",
-        "- 不要整理、也不要输出【前情提要】分区，只顺当天的记录；",
-        "- 每条单独一行、以「- 」开头，只输出这些行。",
-    ]
-    current = str(memo_text or "").strip()
-    if current:
-        # 只把「当天记录」放进尾巴（前情提要原样保留在库里，不交给模型）
-        from . import memo as memo_mod
-
-        _preface, records = memo_mod.split_sections(current)
-        target = records if _preface and records else current
-        lines.append(f"\n当前备忘录（只整理这一部分）：\n{target[-4000:]}")
-    return "\n".join(lines)
 
 
 def memo_dialogue_task(
@@ -171,6 +148,63 @@ def cards_task(day: str, *, min_cards: int = 1, max_cards: int = 2) -> str:
     )
 
 
+def gifts_task(
+    day: str,
+    *,
+    pending: Sequence[Mapping[str, Any]] = (),
+    max_add: int = gifts_mod.PACK_DAILY_MAX,
+) -> str:
+    """抽当天真实发生过的送礼，并顺手补全礼物册里缺的小故事。
+
+    ``pending`` 只放需要补全的几条（草稿缺故事、或已定稿但故事空），
+    有才拼进尾巴 —— 没有就是几十个字的小任务，前面整段素材照样命中缓存。
+    """
+
+    limit = max(0, int(max_add))
+    lines = [
+        f"任务：从 {day} 的素材里挑出这一天真正发生过的「送礼」：主人送给猫娘的、猫娘送给主人的。",
+        f"只挑有具体物件的（围巾、蛋糕、手链、挂件这类；吃的算礼物，亲亲抱抱这类动作不算），"
+        f"最多 {limit} 件，没有就只输出「无」。",
+        "格式严格如下，每件一块，不要写别的内容：",
+        "- 动作：新增",
+        "  名称：物件名，2~20 字，不要带量词",
+        "  方向：送猫娘 / 送主人",
+        "  时间：HH:MM，素材里看不出来就留空",
+        f"  故事：{gifts_mod.STORY_MIN}~{gifts_mod.STORY_MAX} 字的描写，写当时的样子或情形，"
+        "不抒情、不评价、不编造素材里没有的东西",
+        "  原话：最能说明这件礼物的一句原话，30 字以内",
+    ]
+    if pending:
+        lines.append("")
+        lines.append("礼物册里已经记下这几件，需要补全，不要重复新增：")
+        for item in pending:
+            when = " ".join(
+                part
+                for part in (str(item.get("day") or ""), str(item.get("at") or ""))
+                if part
+            )
+            need = "故事已有，不要改写" if item.get("story") else "还没有故事"
+            lines.append(
+                f"- {item.get('id') or ''} {item.get('name') or ''}"
+                f"（{when or '时间没记'}，{need}）"
+            )
+        lines.extend(
+            [
+                "要补全就另起一块：",
+                "- 动作：补充",
+                "  对应：上面那件的编号",
+                f"  故事：{gifts_mod.STORY_MIN}~{gifts_mod.STORY_MAX} 字",
+                "",
+                "确认那件根本不是礼物（只是随口一说）才打「判否」：",
+                "- 动作：判否",
+                "  对应：编号",
+                "  原因：一句话",
+            ]
+        )
+    lines.append("不要新增承诺券（撒娇券那一类由主人自己发），也不要输出【礼物】以外的段落。")
+    return "\n".join(lines)
+
+
 def diary_style(config: Any) -> str:
     master = getattr(config, "master_name", "主人") or "主人"
     catgirl = getattr(config, "catgirl_name", "猫娘") or "猫娘"
@@ -263,6 +297,53 @@ def parse_title(raw: str) -> str:
     return ""
 
 
+def memo_cluster_task(day: str, clusters: list[list[str]]) -> str:
+    """只让模型处理「本地判定为疑似重复」的几簇，其余条目原样保留、不进 prompt。
+
+    这样输出从「整篇备忘录」降到「几行合并句」，模型的活也从「重写」变成「合并」：
+    输入是几簇候选句（几百字），输出是同样行数的合并句。
+    """
+
+    lines = [
+        f"任务：{day} 的备忘录里有几组意思重复的句子，请每组只留一句。",
+        "要求：",
+        "- 每组输出一句，必须覆盖这一组里出现过的**全部**信息；能直接选其中一句就选那句，然后把其余句子里的细节并进去；",
+        "- 保留原来的说法、称呼、专名和称呼关系，不要换人称、不要改事实、不要补充没写过的内容；",
+        "- 不要抒情、不要评价、不要加「今天」「总之」这类总结词；",
+        f"- 严格输出 {len(clusters)} 行，行首写组号加「. 」，例如「1. 下午和猫娘在营地烤了小鱼」；",
+        "- 不要输出别的任何内容，不要以「- 」开头。",
+    ]
+    for index, group in enumerate(clusters, start=1):
+        lines.append(f"\n第 {index} 组：")
+        lines.extend(f"- {item}" for item in group)
+    return "\n".join(lines)
+
+
+_CLUSTER_LINE_RE = re.compile(r"^\s*(\d{1,3})\s*[.、)）．]\s*(.+?)\s*$")
+
+
+def parse_cluster_merges(raw: str, count: int) -> list[str] | None:
+    """解析「组号. 合并句」；缺组、重号、空句都算失败（返回 None，调用方保留原文）。
+
+    宁可整次放弃也不写回半成品：备忘录是章节与日记的素材，错一次会一路传下去。
+    """
+
+    if count <= 0:
+        return None
+    found: dict[int, str] = {}
+    for line in (raw or "").splitlines():
+        match = _CLUSTER_LINE_RE.match(line.strip())
+        if not match:
+            continue
+        index = int(match.group(1))
+        body = match.group(2).strip().lstrip("-•· ").strip()
+        if 1 <= index <= count and body:
+            found[index] = body
+    if len(found) != count:
+        return None
+    return [found[index] for index in range(1, count + 1)]
+
+
 def parse_memo(raw: str) -> str:
     """只保留「- 」开头的条目；没有条目前缀时按行清洗后兜底。"""
 
@@ -291,3 +372,15 @@ def parse_cards(raw: str) -> dict:
     if not text or text.startswith("无"):
         return {"cards": []}
     return memories_mod.parse_sections("【记忆卡】\n" + text)
+
+
+def parse_gifts(raw: str) -> list[dict]:
+    """解析礼物段：每块以「- 动作：…」开头，字段与动作交给 gifts 模块认。
+
+    没写「动作」的块一律不认（宁可漏，也不把格式乱掉的输出写进礼物册）。
+    """
+
+    text = (raw or "").strip()
+    if not text or text.startswith("无"):
+        return []
+    return gifts_mod.parse_model_text(text)
